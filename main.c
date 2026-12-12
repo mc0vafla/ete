@@ -4345,6 +4345,7 @@ static void tree_go_up(void) {
     }
     E.tree_sel = 0;
     E.tree_off = 0;
+    tree_set_expanded(old_root, true);
     tree_rebuild();
     for (size_t i = 0; i < E.tree_count; i++) {
         if (strcmp(E.tree_items[i].path, old_root) == 0) {
@@ -4637,10 +4638,7 @@ static void tree_process_key(int key) {
         }
     } else if (key == 'h' || key == KEY_ARROW_LEFT) {
         TreeEntry *e = &E.tree_items[E.tree_sel];
-        if (e->is_dir && e->is_expanded) {
-            tree_set_expanded(e->path, false);
-            tree_rebuild();
-        } else if (e->depth > 0) {
+        if (e->depth > 0) {
             int target_d = e->depth - 1;
             for (size_t i = E.tree_sel; i > 0; i--) {
                 if (E.tree_items[i - 1].depth == target_d && E.tree_items[i - 1].is_dir) {
