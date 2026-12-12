@@ -425,7 +425,7 @@ static void enable_raw_mode(void) {
 
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1) die("tcsetattr");
     E.raw_enabled = true;
-    write(STDOUT_FILENO, "\x1b[?1049h\x1b[2 q\x1b[?1000h\x1b[?1002h\x1b[?1006h", 37);
+    write(STDOUT_FILENO, "\x1b[?1049h\x1b[2J\x1b[H\x1b[2 q\x1b[?1000h\x1b[?1002h\x1b[?1006h", 44);
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1956,7 +1956,6 @@ static void delete_lines_range(WinNode *w, size_t sr, size_t er) {
     Buffer *b = w->buf;
     if (sr > er) { size_t t = sr; sr = er; er = t; }
     if (er >= b->num_lines) er = b->num_lines - 1;
-    yank_lines_range(b, sr, er);
     for (size_t r = sr; r <= er; r++) {
         buffer_delete_line(b, sr);
     }
@@ -1994,7 +1993,6 @@ static void yank_char_range(Buffer *b, size_t sr, size_t sc, size_t er, size_t e
 
 static void delete_char_range(WinNode *w, size_t sr, size_t sc, size_t er, size_t ec, bool inclusive) {
     Buffer *b = w->buf;
-    yank_char_range(b, sr, sc, er, ec, inclusive);
     if (sr == er) {
         Line *l = &b->lines[sr];
         size_t end = inclusive ? utf8_next(l->data, l->len, ec) : ec;
@@ -2095,6 +2093,119 @@ static void paste_yank(WinNode *w, bool before, int count) {
     }
 }
 
+static void visual_paste_replace(int count) {
+    sync_yank_from_clipboard();
+    if (!E.yank_buf) {
+        E.mode = MODE_NORMAL;
+        clamp_cursor(E.cur_win, MODE_NORMAL);
+        return;
+    }
+    WinNode *w = E.cur_win;
+    Buffer *b = w->buf;
+    if (count < 1) count = 1;
+    buffer_push_undo(b, w->row, w->col);
+
+    if (E.mode == MODE_VISUAL_LINE) {
+        size_t sr, er;
+        visual_line_bounds(&sr, &er);
+        if (er >= b->num_lines) er = b->num_lines - 1;
+        bool deleted_all = (sr == 0 && er + 1 == b->num_lines);
+        for (size_t r = sr; r <= er; r++) {
+            buffer_delete_line(b, sr);
+        }
+        size_t ins_at = deleted_all ? 0 : sr;
+        if (ins_at > b->num_lines) ins_at = b->num_lines;
+        size_t first_inserted = ins_at;
+        for (int rep = 0; rep < count; rep++) {
+            const char *p = E.yank_buf;
+            while (1) {
+                const char *nl = strchr(p, '\n');
+                size_t len = nl ? (size_t)(nl - p) : strlen(p);
+                buffer_insert_line(b, ins_at, p, len);
+                ins_at++;
+                if (!nl) break;
+                p = nl + 1;
+            }
+        }
+        if (deleted_all && b->num_lines > ins_at) {
+            buffer_delete_line(b, ins_at);
+        }
+        w->row = first_inserted;
+        w->col = 0;
+        w->pref_col = 0;
+        b->dirty = true;
+        b->edit_seq++;
+        E.mode = MODE_NORMAL;
+        clamp_cursor(w, MODE_NORMAL);
+    } else if (E.mode == MODE_VISUAL) {
+        size_t sr, sc, er, ec;
+        visual_char_bounds(&sr, &sc, &er, &ec);
+        if (sr == er) {
+            Line *l = &b->lines[sr];
+            size_t end = utf8_next(l->data, l->len, ec);
+            if (end > l->len) end = l->len;
+            if (end > sc) {
+                line_delete_range(l, sc, end - sc);
+            }
+        } else {
+            Line *first = &b->lines[sr];
+            Line *last = &b->lines[er];
+            size_t tail_start = utf8_next(last->data, last->len, ec);
+            if (tail_start > last->len) tail_start = last->len;
+            first->len = sc;
+            first->data[sc] = '\0';
+            if (tail_start < last->len) {
+                line_insert_bytes(first, first->len, last->data + tail_start, last->len - tail_start);
+            }
+            for (size_t r = sr + 1; r <= er; r++) {
+                buffer_delete_line(b, sr + 1);
+            }
+        }
+        w->row = sr;
+        size_t ins_col = sc;
+        if (ins_col > b->lines[w->row].len) ins_col = b->lines[w->row].len;
+        for (int rep = 0; rep < count; rep++) {
+            const char *p = E.yank_buf;
+            const char *nl = strchr(p, '\n');
+            if (!nl) {
+                size_t len = strlen(p);
+                line_insert_bytes(&b->lines[w->row], ins_col, p, len);
+                ins_col += len;
+            } else {
+                Line *cur = &b->lines[w->row];
+                size_t tail_len = cur->len - ins_col;
+                char *tail = tail_len ? strdup(cur->data + ins_col) : strdup("");
+                cur->len = ins_col;
+                cur->data[ins_col] = '\0';
+                size_t first_len = (size_t)(nl - p);
+                line_insert_bytes(cur, ins_col, p, first_len);
+                p = nl + 1;
+                size_t cur_r = w->row;
+                while ((nl = strchr(p, '\n')) != NULL) {
+                    cur_r++;
+                    buffer_insert_line(b, cur_r, p, (size_t)(nl - p));
+                    p = nl + 1;
+                }
+                cur_r++;
+                size_t last_len = strlen(p);
+                buffer_insert_line(b, cur_r, p, last_len);
+                ins_col = last_len;
+                if (tail_len > 0) {
+                    line_insert_bytes(&b->lines[cur_r], last_len, tail, tail_len);
+                }
+                free(tail);
+                w->row = cur_r;
+            }
+        }
+        w->col = (ins_col > 0) ? utf8_prev(b->lines[w->row].data, ins_col) : 0;
+        w->pref_col = w->col;
+        b->dirty = true;
+        b->edit_seq++;
+        E.mode = MODE_NORMAL;
+        clamp_cursor(w, MODE_NORMAL);
+    }
+}
+
 static void paste_clipboard_any_mode(void) {
     sync_yank_from_clipboard();
     if (!E.yank_buf || !E.yank_buf[0]) return;
@@ -2153,9 +2264,7 @@ static void paste_clipboard_any_mode(void) {
 
     if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE) {
         clear_pending();
-        buffer_push_undo(b, w->row, w->col);
-        visual_delete_selection();
-        paste_yank(w, true, 1);
+        visual_paste_replace(1);
         return;
     }
 
@@ -5019,6 +5128,7 @@ static void tree_process_key(int key) {
 }
 
 static void editor_refresh_screen(void) {
+    update_window_size();
     if (E.cur_win && E.cur_win->buf->git_in_repo && E.cur_win->buf->git_seq != E.cur_win->buf->edit_seq) {
         buffer_update_git(E.cur_win->buf);
     }
@@ -5717,6 +5827,11 @@ static void process_normal_or_visual_key(int key) {
             visual_yank_selection();
             return;
         }
+        if (key == 'p' || key == 'P') {
+            clear_pending();
+            visual_paste_replace(eff_count);
+            return;
+        }
     }
 
     if (E.op_char != 0 && key == E.op_char) {
@@ -6049,7 +6164,6 @@ static void process_normal_or_visual_key(int key) {
                 for (int i = 0; i < eff_count && end_c < l->len; i++) {
                     end_c = utf8_next(l->data, l->len, end_c);
                 }
-                yank_char_range(b, w->row, w->col, w->row, end_c, false);
                 line_delete_range(l, w->col, end_c - w->col);
                 b->dirty = true; b->edit_seq++;
             }
@@ -6061,7 +6175,6 @@ static void process_normal_or_visual_key(int key) {
             buffer_push_undo(b, w->row, w->col);
             size_t end_r = w->row + (size_t)eff_count - 1;
             if (end_r >= b->num_lines) end_r = b->num_lines - 1;
-            yank_lines_range(b, w->row, end_r);
             for (size_t r = end_r; r > w->row; r--) {
                 free(b->lines[r].data);
                 memmove(&b->lines[r], &b->lines[r + 1], (b->num_lines - r - 1) * sizeof(Line));
@@ -6084,7 +6197,6 @@ static void process_normal_or_visual_key(int key) {
                 for (int i = 0; i < eff_count && end_c < l->len; i++) {
                     end_c = utf8_next(l->data, l->len, end_c);
                 }
-                yank_char_range(b, w->row, w->col, w->row, end_c, false);
                 line_delete_range(l, w->col, end_c - w->col);
                 b->dirty = true; b->edit_seq++;
                 clamp_cursor(w, MODE_NORMAL);
