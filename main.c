@@ -4328,7 +4328,7 @@ static void render_marks_panel(ABuf *ab) {
     }
 
     char title[128];
-    snprintf(title, sizeof(title), " Marks (%zu) [l:jump h:del ^X:clear] ", b->num_marks);
+    snprintf(title, sizeof(title), " Marks (%zu) ", b->num_marks);
     int tlen = (int)strlen(title);
     if (tlen > inner_w) tlen = inner_w;
     int left_dash = (inner_w - tlen) / 2;
