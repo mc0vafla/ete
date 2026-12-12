@@ -178,6 +178,12 @@ typedef struct {
     size_t cmd_len;
     char search_query[512];
     bool search_hl_active;
+    size_t search_orig_row;
+    size_t search_orig_col;
+    size_t search_orig_row_off;
+    size_t search_orig_col_off;
+    size_t search_orig_tree_sel;
+    size_t search_orig_tree_off;
     char status_msg[256];
     bool status_is_err;
     bool should_quit;
@@ -286,6 +292,7 @@ static void clear_pending(void);
 static void visual_delete_selection(void);
 static void lsp_did_change(Buffer *b);
 static void enter_command_mode(EditorMode mode);
+static int gutter_width(const Buffer *b);
 static void handle_mouse_event(void);
 
 static void die(const char *msg) {
@@ -2408,6 +2415,11 @@ static void execute_substitute(const char *cmd, bool all_lines) {
     size_t repl_len = strlen(repl);
     int total_subs = 0;
     int total_lines = 0;
+    bool has_sub_pos = false;
+    bool sub_visible = false;
+    size_t sub_row = 0, sub_col = 0;
+    WinNode *w = E.cur_win;
+    int text_rows = (w->height > 1) ? (w->height - 1) : 1;
 
     for (size_t r = r_start; r <= r_end; r++) {
         Line *l = &b->lines[r];
@@ -2418,6 +2430,14 @@ static void execute_substitute(const char *cmd, bool all_lines) {
         while (off <= l->len) {
             size_t ms, me;
             if (!find_in_line(l->data, off, pat, icase, &ms, &me)) break;
+            if (!has_sub_pos) {
+                has_sub_pos = true;
+                sub_row = r;
+                sub_col = ms;
+            }
+            if (r >= w->row_off && r < w->row_off + (size_t)text_rows) {
+                sub_visible = true;
+            }
             if (ms > off) ab_append(&nb, l->data + off, ms - off);
             ab_append(&nb, repl, repl_len);
             line_subs++;
@@ -2446,6 +2466,11 @@ static void execute_substitute(const char *cmd, bool all_lines) {
 
     if (total_subs > 0) {
         b->dirty = true; b->edit_seq++;
+        if (has_sub_pos && !sub_visible) {
+            w->row = sub_row;
+            w->col = sub_col;
+            w->pref_col = sub_col;
+        }
         clamp_cursor(E.cur_win, E.mode);
         set_status(false, "%d substitution%s on %d line%s",
                    total_subs, total_subs == 1 ? "" : "s",
@@ -3296,6 +3321,87 @@ static void get_active_highlight_pattern(char *out, size_t cap, bool *is_regex) 
     }
     if (E.search_hl_active && E.search_query[0]) {
         snprintf(out, cap, "%s", E.search_query);
+    }
+}
+
+static size_t line_byte_to_vcol(const Line *l, size_t byte_col) {
+    size_t vcol = 0;
+    for (size_t i = 0; i < byte_col && i < l->len; ) {
+        if (l->data[i] == '\t') {
+            vcol += TAB_WIDTH - (vcol % TAB_WIDTH);
+            i++;
+        } else {
+            vcol++;
+            i = utf8_next(l->data, l->len, i);
+        }
+    }
+    return vcol;
+}
+
+static void preview_jump_to_match_if_hidden(void) {
+    char pat[512];
+    bool is_re = false;
+    get_active_highlight_pattern(pat, sizeof(pat), &is_re);
+    (void)is_re;
+    if (!pat[0]) return;
+    bool icase = pat_is_icase(pat);
+
+    if (E.tree_open && E.tree_focused) {
+        int rows = E.screen_rows - 2;
+        if (rows < 1) rows = 1;
+        size_t end_i = E.tree_off + (size_t)rows;
+        if (end_i > E.tree_count) end_i = E.tree_count;
+        for (size_t i = E.tree_off; i < end_i; i++) {
+            size_t ms = 0, me = 0;
+            if (find_in_line(E.tree_items[i].name, 0, pat, icase, &ms, &me)) {
+                return;
+            }
+        }
+        for (size_t step = 1; step <= E.tree_count; step++) {
+            size_t idx = (E.search_orig_tree_sel + step) % E.tree_count;
+            size_t ms = 0, me = 0;
+            if (find_in_line(E.tree_items[idx].name, 0, pat, icase, &ms, &me)) {
+                E.tree_sel = idx;
+                return;
+            }
+        }
+        return;
+    }
+
+    WinNode *w = E.cur_win;
+    if (!w || !w->buf) return;
+    Buffer *b = w->buf;
+    int text_rows = (w->height > 1) ? (w->height - 1) : 1;
+    int gw = gutter_width(b);
+    int text_cols = (w->width > gw) ? (w->width - gw) : 1;
+
+    size_t vis_end = w->row_off + (size_t)text_rows;
+    if (vis_end > b->num_lines) vis_end = b->num_lines;
+    for (size_t r = w->row_off; r < vis_end; r++) {
+        Line *l = &b->lines[r];
+        size_t off = 0, ms = 0, me = 0;
+        while (off <= l->len && find_in_line(l->data, off, pat, icase, &ms, &me)) {
+            size_t vc = line_byte_to_vcol(l, ms);
+            if (vc >= w->col_off && vc < w->col_off + (size_t)text_cols) {
+                return;
+            }
+            off = (me > ms) ? me : ms + 1;
+        }
+    }
+
+    size_t start_r = E.search_orig_row;
+    if (start_r >= b->num_lines) start_r = 0;
+    for (size_t step = 0; step <= b->num_lines; step++) {
+        size_t r = (start_r + step) % b->num_lines;
+        Line *l = &b->lines[r];
+        size_t off = (step == 0 && E.search_orig_col < l->len) ? E.search_orig_col : 0;
+        size_t ms = 0, me = 0;
+        if (find_in_line(l->data, off, pat, icase, &ms, &me)) {
+            w->row = r;
+            w->col = ms;
+            w->pref_col = ms;
+            return;
+        }
     }
 }
 
@@ -4980,10 +5086,32 @@ static void enter_command_mode(EditorMode mode) {
     E.cmd_len = 0;
     E.cmd_buf[0] = '\0';
     E.status_msg[0] = '\0';
+    if (E.cur_win) {
+        E.search_orig_row = E.cur_win->row;
+        E.search_orig_col = E.cur_win->col;
+        E.search_orig_row_off = E.cur_win->row_off;
+        E.search_orig_col_off = E.cur_win->col_off;
+    }
+    E.search_orig_tree_sel = E.tree_sel;
+    E.search_orig_tree_off = E.tree_off;
+}
+
+static void restore_search_orig_pos(void) {
+    if (E.tree_open && E.tree_focused) {
+        E.tree_sel = E.search_orig_tree_sel;
+        E.tree_off = E.search_orig_tree_off;
+    } else if (E.cur_win) {
+        E.cur_win->row = E.search_orig_row;
+        E.cur_win->col = E.search_orig_col;
+        E.cur_win->pref_col = E.search_orig_col;
+        E.cur_win->row_off = E.search_orig_row_off;
+        E.cur_win->col_off = E.search_orig_col_off;
+    }
 }
 
 static void process_command_or_search_key(int key) {
     if (key == KEY_ESC || key == KEY_CTRL_C) {
+        restore_search_orig_pos();
         E.mode = (E.prev_mode == MODE_VISUAL || E.prev_mode == MODE_VISUAL_LINE)
                      ? E.prev_mode
                      : MODE_NORMAL;
@@ -5000,11 +5128,13 @@ static void process_command_or_search_key(int key) {
         E.cmd_buf[0] = '\0';
 
         if (m == MODE_COMMAND) {
+            restore_search_orig_pos();
             execute_command(copy);
         } else {
             if (copy[0]) {
                 snprintf(E.search_query, sizeof(E.search_query), "%s", copy);
             }
+            restore_search_orig_pos();
             if (E.tree_open && E.tree_focused) {
                 tree_perform_search(E.search_query, true);
             } else {
@@ -5017,7 +5147,9 @@ static void process_command_or_search_key(int key) {
         if (E.cmd_len > 0) {
             E.cmd_len = utf8_prev(E.cmd_buf, E.cmd_len);
             E.cmd_buf[E.cmd_len] = '\0';
+            preview_jump_to_match_if_hidden();
         } else {
+            restore_search_orig_pos();
             E.mode = MODE_NORMAL;
         }
         return;
@@ -5026,12 +5158,14 @@ static void process_command_or_search_key(int key) {
         while (E.cmd_len > 0 && E.cmd_buf[E.cmd_len - 1] == ' ') E.cmd_len--;
         while (E.cmd_len > 0 && E.cmd_buf[E.cmd_len - 1] != ' ') E.cmd_len--;
         E.cmd_buf[E.cmd_len] = '\0';
+        preview_jump_to_match_if_hidden();
         return;
     }
     if (key >= 32 && key < 256 && key != 127) {
         if (E.cmd_len + 1 < sizeof(E.cmd_buf)) {
             E.cmd_buf[E.cmd_len++] = (char)key;
             E.cmd_buf[E.cmd_len] = '\0';
+            preview_jump_to_match_if_hidden();
         }
     }
 }
