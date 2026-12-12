@@ -4318,6 +4318,42 @@ static void tree_rebuild(void) {
     else if (E.tree_sel >= E.tree_count) E.tree_sel = E.tree_count - 1;
 }
 
+static void tree_go_up(void) {
+    if (!E.tree_root[0]) tree_rebuild();
+    char rp[PATH_MAX];
+    if (realpath(E.tree_root, rp)) {
+        snprintf(E.tree_root, sizeof(E.tree_root), "%s", rp);
+    }
+    if (strcmp(E.tree_root, "/") == 0) {
+        set_status(false, "/");
+        return;
+    }
+    char old_root[PATH_MAX];
+    snprintf(old_root, sizeof(old_root), "%s", E.tree_root);
+    size_t len = strlen(E.tree_root);
+    while (len > 1 && E.tree_root[len - 1] == '/') {
+        E.tree_root[--len] = '\0';
+    }
+    char *slash = strrchr(E.tree_root, '/');
+    if (slash) {
+        if (slash == E.tree_root) {
+            E.tree_root[1] = '\0';
+        } else {
+            *slash = '\0';
+        }
+    }
+    E.tree_sel = 0;
+    E.tree_off = 0;
+    tree_rebuild();
+    for (size_t i = 0; i < E.tree_count; i++) {
+        if (strcmp(E.tree_items[i].path, old_root) == 0) {
+            E.tree_sel = i;
+            break;
+        }
+    }
+    set_status(false, "%s", E.tree_root);
+}
+
 static void tree_toggle(void) {
     if (!E.tree_open) {
         if (E.term_open) term_close();
@@ -4520,7 +4556,14 @@ static void tree_process_key(int key) {
         set_status(false, "Tree refreshed");
         return;
     }
-    if (E.tree_count == 0) return;
+    if (key == '-' || key == KEY_BACKSPACE || key == 'u') {
+        tree_go_up();
+        return;
+    }
+    if (E.tree_count == 0) {
+        if (key == 'h' || key == KEY_ARROW_LEFT) tree_go_up();
+        return;
+    }
     if (key == 'j' || key == KEY_ARROW_DOWN) {
         if (E.tree_sel + 1 < E.tree_count) E.tree_sel++;
     } else if (key == 'k' || key == KEY_ARROW_UP) {
@@ -4550,6 +4593,8 @@ static void tree_process_key(int key) {
                     break;
                 }
             }
+        } else {
+            tree_go_up();
         }
     }
 }
