@@ -6333,6 +6333,7 @@ static void process_normal_or_visual_key(int key) {
             w->pref_col = 0;
             b->dirty = true; b->edit_seq++;
             break;
+        case KEY_ENTER:
         case KEY_CTRL_SHIFT_O:
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
