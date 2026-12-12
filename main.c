@@ -270,6 +270,7 @@ static void editor_refresh_screen(void);
 static void clear_pending(void);
 static void visual_delete_selection(void);
 static void lsp_did_change(Buffer *b);
+static void enter_command_mode(EditorMode mode);
 static void handle_mouse_event(void);
 
 static void die(const char *msg) {
@@ -4478,16 +4479,31 @@ static void tree_render(ABuf *ab) {
                 ab_append(ab, " ", 1);
                 col += 2;
             }
-            if (e->is_dir) ab_str(ab, sel ? "\x1b[38;5;212;1m" : "\x1b[38;5;212m");
-            else ab_str(ab, sel ? "\x1b[38;5;255;1m" : "\x1b[38;5;252m");
-            for (const char *p = e->name; *p && col < E.tree_width; ) {
+            const char *base_col = e->is_dir
+                ? (sel ? "\x1b[38;5;212;1m" : "\x1b[38;5;212m")
+                : (sel ? "\x1b[38;5;255;1m" : "\x1b[38;5;252m");
+            const char *tpat = (E.mode == MODE_SEARCH) ? E.cmd_buf
+                : ((E.search_hl_active && E.search_query[0]) ? E.search_query : NULL);
+            size_t ms = 0, me = 0;
+            bool has_m = (tpat && tpat[0] && find_in_line(e->name, 0, tpat, pat_is_icase(tpat), &ms, &me));
+            ab_str(ab, base_col);
+            size_t nlen = strlen(e->name);
+            for (size_t ni = 0; ni < nlen && col < E.tree_width; ) {
                 size_t clen = 1;
-                unsigned char c = (unsigned char)*p;
+                unsigned char c = (unsigned char)e->name[ni];
                 if ((c & 0xE0) == 0xC0) clen = 2;
                 else if ((c & 0xF0) == 0xE0) clen = 3;
                 else if ((c & 0xF8) == 0xF0) clen = 4;
-                ab_append(ab, p, clen);
-                p += clen;
+                if (ni + clen > nlen) clen = nlen - ni;
+                bool in_m = (has_m && ni >= ms && ni < me);
+                if (in_m) ab_str(ab, "\x1b[48;5;220;38;5;232;1m");
+                ab_append(ab, e->name + ni, clen);
+                if (in_m) {
+                    ab_str(ab, "\x1b[0m");
+                    if (sel) ab_str(ab, E.tree_focused ? "\x1b[48;5;237m" : "\x1b[48;5;235m");
+                    ab_str(ab, base_col);
+                }
+                ni += clen;
                 col++;
             }
             if (e->is_link && e->link_target[0] && col + 4 < E.tree_width) {
@@ -4521,6 +4537,33 @@ static void tree_render(ABuf *ab) {
     ab_str(ab, "\x1b[0m\x1b[38;5;175m\xe2\x94\x82\x1b[0m");
 }
 
+static void tree_perform_search(const char *pat, bool forward) {
+    if (!pat || !pat[0] || E.tree_count == 0) return;
+    E.search_hl_active = true;
+    size_t total = E.tree_count;
+    size_t start = E.tree_sel;
+    bool icase = pat_is_icase(pat);
+
+    for (size_t step = 1; step <= total; step++) {
+        size_t idx = forward
+            ? (start + step) % total
+            : (start + total - (step % total)) % total;
+        size_t ms = 0, me = 0;
+        if (find_in_line(E.tree_items[idx].name, 0, pat, icase, &ms, &me)) {
+            E.tree_sel = idx;
+            if (forward && idx < start) {
+                set_status(false, "Search hit BOTTOM, continuing at TOP");
+            } else if (!forward && idx > start) {
+                set_status(false, "Search hit TOP, continuing at BOTTOM");
+            } else {
+                set_status(false, "%s%s", forward ? "/" : "?", pat);
+            }
+            return;
+        }
+    }
+    set_status(true, "E486: Pattern not found: %s", pat);
+}
+
 static void tree_process_key(int key) {
     if (key == KEY_MOUSE) {
         handle_mouse_event();
@@ -4549,6 +4592,18 @@ static void tree_process_key(int key) {
     }
     if (key == KEY_ALT_L) {
         resize_side_panel(4);
+        return;
+    }
+    if (key == '/') {
+        enter_command_mode(MODE_SEARCH);
+        return;
+    }
+    if (key == 'n') {
+        tree_perform_search(E.search_query, true);
+        return;
+    }
+    if (key == 'N') {
+        tree_perform_search(E.search_query, false);
         return;
     }
     if (key == 'r') {
@@ -4653,14 +4708,14 @@ static void editor_refresh_screen(void) {
         ab_printf(&ab, "-- %s --", ind);
     }
 
-    if (E.tree_open && E.tree_focused) {
+    if (E.mode == MODE_COMMAND || E.mode == MODE_SEARCH) {
+        ab_printf(&ab, "\x1b[6 q\x1b[%d;%zuH", E.screen_rows, E.cmd_len + 2);
+    } else if (E.tree_open && E.tree_focused) {
         int ty = (int)(E.tree_sel - E.tree_off) + 1;
         if (ty < 1) ty = 1;
         ab_printf(&ab, "\x1b[2 q\x1b[%d;1H", ty);
     } else if (E.term_open && E.term_focused) {
         ab_printf(&ab, "\x1b[6 q\x1b[%d;%dH", E.term_cy + 1, E.term_left + E.term_cx + 1);
-    } else if (E.mode == MODE_COMMAND || E.mode == MODE_SEARCH) {
-        ab_printf(&ab, "\x1b[6 q\x1b[%d;%zuH", E.screen_rows, E.cmd_len + 2);
     } else {
         WinNode *w = E.cur_win;
         Line *l = &w->buf->lines[w->row];
@@ -4718,7 +4773,11 @@ static void process_command_or_search_key(int key) {
             if (copy[0]) {
                 snprintf(E.search_query, sizeof(E.search_query), "%s", copy);
             }
-            perform_search(E.search_query, true);
+            if (E.tree_open && E.tree_focused) {
+                tree_perform_search(E.search_query, true);
+            } else {
+                perform_search(E.search_query, true);
+            }
         }
         return;
     }
@@ -5777,11 +5836,6 @@ static void editor_process_keypress(void) {
         return;
     }
 
-    if (E.tree_open && E.tree_focused) {
-        tree_process_key(key);
-        return;
-    }
-
     if (E.term_open && E.term_focused) {
         term_send_key(key);
         return;
@@ -5794,6 +5848,11 @@ static void editor_process_keypress(void) {
 
     if (E.mode == MODE_COMMAND || E.mode == MODE_SEARCH) {
         process_command_or_search_key(key);
+        return;
+    }
+
+    if (E.tree_open && E.tree_focused) {
+        tree_process_key(key);
     } else if (E.mode == MODE_INSERT) {
         process_insert_key(key);
     } else {
