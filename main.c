@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <time.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +48,9 @@ enum {
     KEY_CTRL_P = 16,
     KEY_CTRL_Q = 17,
     KEY_CTRL_R = 18,
+    KEY_CTRL_S = 19,
     KEY_CTRL_W = 23,
+    KEY_CTRL_X = 24,
     KEY_ESC = 27,
     KEY_BACKSPACE = 127,
     KEY_ARROW_LEFT = 1000,
@@ -92,6 +95,12 @@ typedef struct {
 } UndoState;
 
 typedef struct {
+    size_t row;
+    size_t col;
+    int64_t created_at;
+} Mark;
+
+typedef struct {
     Line *lines;
     size_t num_lines;
     size_t cap_lines;
@@ -110,6 +119,9 @@ typedef struct {
     char git_head_tmp[128];
     unsigned long edit_seq;
     unsigned long git_seq;
+    Mark *marks;
+    size_t num_marks;
+    size_t cap_marks;
 } Buffer;
 
 typedef enum {
@@ -250,6 +262,9 @@ typedef struct {
     char **tree_expanded;
     size_t tree_exp_count;
     size_t tree_exp_cap;
+    bool marks_open;
+    size_t marks_sel;
+    size_t marks_off;
 } Editor;
 
 typedef struct TreeEntry {
@@ -732,7 +747,7 @@ static uint64_t hash_lines(const Line *lines, size_t num_lines) {
     return h;
 }
 
-static bool buffer_get_undo_path(const Buffer *b, char *out, size_t cap) {
+static bool buffer_get_cache_path(const Buffer *b, const char *ext, char *out, size_t cap) {
     if (!b || !b->filename || !b->filename[0]) return false;
     const char *home = getenv("HOME");
     if (!home || !home[0]) return false;
@@ -766,9 +781,115 @@ static bool buffer_get_undo_path(const Buffer *b, char *out, size_t cap) {
         h2 ^= *p;
         h2 *= 0xbf58476d1ce4e5b9ULL;
     }
-    int n = snprintf(out, cap, "%s/%016llx%016llx.undo", dir,
-                     (unsigned long long)h1, (unsigned long long)h2);
+    int n = snprintf(out, cap, "%s/%016llx%016llx.%s", dir,
+                     (unsigned long long)h1, (unsigned long long)h2, ext);
     return n > 0 && (size_t)n < cap;
+}
+
+static bool buffer_get_undo_path(const Buffer *b, char *out, size_t cap) {
+    return buffer_get_cache_path(b, "undo", out, cap);
+}
+
+static void buffer_save_marks(const Buffer *b) {
+    if (!b || b->read_only) return;
+    char path[PATH_MAX];
+    if (!buffer_get_cache_path(b, "marks", path, sizeof(path))) return;
+    if (b->num_marks == 0) {
+        unlink(path);
+        return;
+    }
+    char tmp_path[PATH_MAX + 16];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) return;
+
+    const char magic[8] = {'E','T','E','M','A','R','K','1'};
+    uint32_t cnt = (uint32_t)b->num_marks;
+    bool ok = (fwrite(magic, 1, 8, fp) == 8 && fwrite(&cnt, sizeof(cnt), 1, fp) == 1);
+    for (size_t i = 0; ok && i < b->num_marks; i++) {
+        uint64_t r = (uint64_t)b->marks[i].row;
+        uint64_t c = (uint64_t)b->marks[i].col;
+        int64_t ts = b->marks[i].created_at;
+        ok = (fwrite(&r, sizeof(r), 1, fp) == 1 &&
+              fwrite(&c, sizeof(c), 1, fp) == 1 &&
+              fwrite(&ts, sizeof(ts), 1, fp) == 1);
+    }
+    if (fclose(fp) != 0) ok = false;
+    if (ok) rename(tmp_path, path);
+    else unlink(tmp_path);
+}
+
+static void buffer_load_marks(Buffer *b) {
+    if (!b || b->read_only) return;
+    b->num_marks = 0;
+    char path[PATH_MAX];
+    if (!buffer_get_cache_path(b, "marks", path, sizeof(path))) return;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+
+    char magic[8];
+    uint32_t cnt = 0;
+    if (fread(magic, 1, 8, fp) != 8 || memcmp(magic, "ETEMARK1", 8) != 0 ||
+        fread(&cnt, sizeof(cnt), 1, fp) != 1 || cnt > 100000U) {
+        fclose(fp);
+        return;
+    }
+    if (cnt > b->cap_marks) {
+        size_t ncap = cnt + 16;
+        Mark *nm = realloc(b->marks, ncap * sizeof(Mark));
+        if (!nm) {
+            fclose(fp);
+            return;
+        }
+        b->marks = nm;
+        b->cap_marks = ncap;
+    }
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t r = 0, c = 0;
+        int64_t ts = 0;
+        if (fread(&r, sizeof(r), 1, fp) != 1 ||
+            fread(&c, sizeof(c), 1, fp) != 1 ||
+            fread(&ts, sizeof(ts), 1, fp) != 1) {
+            b->num_marks = 0;
+            fclose(fp);
+            return;
+        }
+        b->marks[b->num_marks].row = (size_t)r;
+        b->marks[b->num_marks].col = (size_t)c;
+        b->marks[b->num_marks].created_at = ts;
+        b->num_marks++;
+    }
+    fclose(fp);
+}
+
+static void buffer_add_mark(Buffer *b, size_t row, size_t col) {
+    if (!b) return;
+    if (b->num_marks == b->cap_marks) {
+        size_t ncap = b->cap_marks ? b->cap_marks * 2 : 16;
+        Mark *nm = realloc(b->marks, ncap * sizeof(Mark));
+        if (!nm) die("realloc");
+        b->marks = nm;
+        b->cap_marks = ncap;
+    }
+    b->marks[b->num_marks].row = row;
+    b->marks[b->num_marks].col = col;
+    b->marks[b->num_marks].created_at = (int64_t)time(NULL);
+    b->num_marks++;
+    buffer_save_marks(b);
+    set_status(false, "Mark saved at line %zu", row + 1);
+}
+
+static void buffer_delete_mark(Buffer *b, size_t idx) {
+    if (!b || idx >= b->num_marks) return;
+    memmove(&b->marks[idx], &b->marks[idx + 1], (b->num_marks - idx - 1) * sizeof(Mark));
+    b->num_marks--;
+    buffer_save_marks(b);
+}
+
+static void buffer_clear_marks(Buffer *b) {
+    if (!b) return;
+    b->num_marks = 0;
+    buffer_save_marks(b);
 }
 
 static bool undo_write_state(FILE *fp, const UndoState *st) {
@@ -1144,6 +1265,7 @@ static void buffer_load_file(Buffer *b, const char *filename) {
     undo_clear_redo(b);
     b->dirty = false;
     buffer_load_undo(b);
+    buffer_load_marks(b);
     buffer_init_git_head(b);
     buffer_update_git(b);
     set_status(false, "\"%s\" %zuL", filename, b->num_lines);
@@ -1182,6 +1304,7 @@ static bool buffer_save_file(Buffer *b, const char *filename) {
     }
     b->dirty = false;
     buffer_save_undo(b);
+    buffer_save_marks(b);
     buffer_init_git_head(b);
     buffer_update_git(b);
     set_status(false, "\"%s\" %zuL, %zuB written", b->filename, b->num_lines, total_bytes);
@@ -4174,6 +4297,116 @@ static void render_cmd_out_panel(ABuf *ab) {
     ab_str(ab, "\xe2\x95\xaf\x1b[0m");
 }
 
+static void render_marks_panel(ABuf *ab) {
+    if (!E.marks_open || !E.cur_win) return;
+    Buffer *b = E.cur_win->buf;
+    int box_w = (E.screen_cols * 4) / 5;
+    if (box_w < 46) box_w = 46;
+    if (box_w > E.screen_cols - 2) box_w = E.screen_cols - 2;
+    if (box_w < 20) return;
+    int inner_w = box_w - 2;
+    int left_col = (E.screen_cols - box_w) / 2 + 1;
+
+    int max_body = (E.screen_rows * 3) / 5;
+    if (max_body < 5) max_body = 5;
+    if (max_body > E.screen_rows - 4) max_body = E.screen_rows - 4;
+    if (max_body < 1) max_body = 1;
+    int body_h = (int)(b->num_marks > 0 ? b->num_marks : 1);
+    if (body_h < 3) body_h = 3;
+    if (body_h > max_body) body_h = max_body;
+    int total_h = body_h + 2;
+    int top_row = (E.screen_rows - total_h) / 2 + 1;
+    if (top_row < 1) top_row = 1;
+
+    if (b->num_marks > 0) {
+        if (E.marks_sel >= b->num_marks) E.marks_sel = b->num_marks - 1;
+        if (E.marks_sel < E.marks_off) E.marks_off = E.marks_sel;
+        if (E.marks_sel >= E.marks_off + (size_t)body_h) E.marks_off = E.marks_sel - (size_t)body_h + 1;
+    } else {
+        E.marks_sel = 0;
+        E.marks_off = 0;
+    }
+
+    char title[128];
+    snprintf(title, sizeof(title), " Marks (%zu) [l:jump h:del ^X:clear] ", b->num_marks);
+    int tlen = (int)strlen(title);
+    if (tlen > inner_w) tlen = inner_w;
+    int left_dash = (inner_w - tlen) / 2;
+    int right_dash = inner_w - tlen - left_dash;
+
+    ab_printf(ab, "\x1b[%d;%dH\x1b[48;5;235;38;5;141m\xe2\x95\xad", top_row, left_col);
+    for (int i = 0; i < left_dash; i++) ab_str(ab, "\xe2\x94\x80");
+    ab_str(ab, "\x1b[38;5;222;1m");
+    ab_append(ab, title, (size_t)tlen);
+    ab_str(ab, "\x1b[0;48;5;235;38;5;141m");
+    for (int i = 0; i < right_dash; i++) ab_str(ab, "\xe2\x94\x80");
+    ab_str(ab, "\xe2\x95\xae\x1b[0m");
+
+    int text_w = inner_w - 2;
+    for (int y = 0; y < body_h; y++) {
+        size_t idx = E.marks_off + (size_t)y;
+        bool has_item = (idx < b->num_marks);
+        bool sel = (has_item && idx == E.marks_sel);
+        ab_printf(ab, "\x1b[%d;%dH\x1b[48;5;235;38;5;141m\xe2\x94\x82", top_row + 1 + y, left_col);
+        ab_str(ab, sel ? "\x1b[48;5;63;38;5;231;1m " : "\x1b[48;5;235;38;5;252m ");
+
+        int col = 0;
+        if (has_item) {
+            Mark *m = &b->marks[idx];
+            time_t ts = (time_t)m->created_at;
+            struct tm tm_info;
+            char tbuf[32] = "0000-00-00 00:00:00";
+            if (localtime_r(&ts, &tm_info)) {
+                strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_info);
+            }
+            const char *ltext = (m->row < b->num_lines) ? b->lines[m->row].data : "";
+            while (*ltext == ' ' || *ltext == '\t') ltext++;
+
+            char prefix[96];
+            snprintf(prefix, sizeof(prefix), "L%-5zu %s  ", m->row + 1, tbuf);
+            for (const char *q = prefix; *q && col < text_w; q++) {
+                ab_append(ab, q, 1);
+                col++;
+            }
+            for (const char *q = ltext; *q && col < text_w; ) {
+                unsigned char c = (unsigned char)*q;
+                if (c == '\t') {
+                    ab_append(ab, " ", 1);
+                    col++;
+                    q++;
+                } else if (c < 0x20 || c == 0x7f) {
+                    ab_append(ab, ".", 1);
+                    col++;
+                    q++;
+                } else {
+                    size_t clen = utf8_char_len(c);
+                    if (strlen(q) < clen) clen = 1;
+                    ab_append(ab, q, clen);
+                    q += clen;
+                    col++;
+                }
+            }
+        } else if (b->num_marks == 0 && y == 0) {
+            const char *empty_msg = "(no marks in this file)";
+            for (const char *q = empty_msg; *q && col < text_w; q++) {
+                ab_append(ab, q, 1);
+                col++;
+            }
+        }
+        while (col < text_w) {
+            ab_append(ab, " ", 1);
+            col++;
+        }
+        ab_str(ab, " \x1b[0;48;5;235;38;5;141m\xe2\x94\x82\x1b[0m");
+    }
+
+    ab_printf(ab, "\x1b[%d;%dH\x1b[48;5;235;38;5;141m\xe2\x95\xb0", top_row + 1 + body_h, left_col);
+    for (int ftr_used = 0; ftr_used < inner_w; ftr_used++) {
+        ab_str(ab, "\xe2\x94\x80");
+    }
+    ab_str(ab, "\xe2\x95\xaf\x1b[0m");
+}
+
 static void render_comp_popup(ABuf *ab, int cy, int cx) {
     if (!E.comp_open || E.comp_count <= 0 || E.mode != MODE_INSERT) return;
     int show = E.comp_count > 8 ? 8 : E.comp_count;
@@ -4683,6 +4916,7 @@ static void editor_refresh_screen(void) {
     render_window(&ab, E.root);
     term_render(&ab);
     render_cmd_out_panel(&ab);
+    render_marks_panel(&ab);
 
     ab_printf(&ab, "\x1b[%d;1H\x1b[K", E.screen_rows);
     if (E.mode == MODE_COMMAND) {
@@ -4989,6 +5223,12 @@ static void process_insert_key(int key) {
             break;
         case KEY_CTRL_D:
             term_toggle_right();
+            break;
+        case KEY_CTRL_S:
+            E.comp_open = false;
+            E.marks_open = true;
+            E.marks_sel = 0;
+            E.marks_off = 0;
             break;
         case KEY_CTRL_Q:
             win_close_current(true);
@@ -5768,6 +6008,18 @@ static void process_normal_or_visual_key(int key) {
             win_close_current(true);
             break;
 
+        case '.':
+            clear_pending();
+            buffer_add_mark(b, w->row, w->col);
+            break;
+
+        case KEY_CTRL_S:
+            clear_pending();
+            E.marks_open = true;
+            E.marks_sel = 0;
+            E.marks_off = 0;
+            break;
+
         case 'K':
             clear_pending();
             lsp_request_pos("textDocument/hover", &E.lsp_hover_id);
@@ -5830,6 +6082,43 @@ static void editor_process_keypress(void) {
             if (E.cmd_out_off + 1 < E.cmd_out_count) E.cmd_out_off++;
         } else if (key == 'k' || key == KEY_ARROW_UP) {
             if (E.cmd_out_off > 0) E.cmd_out_off--;
+        }
+        return;
+    }
+
+    if (E.marks_open) {
+        WinNode *w = E.cur_win;
+        Buffer *b = w->buf;
+        if (key == KEY_ESC || key == 'q' || key == KEY_CTRL_S || key == KEY_CTRL_C) {
+            E.marks_open = false;
+        } else if (key == KEY_CTRL_X) {
+            buffer_clear_marks(b);
+            E.marks_sel = 0;
+            E.marks_off = 0;
+            set_status(false, "Cleared all marks");
+        } else if (b->num_marks > 0) {
+            if (key == 'j' || key == KEY_ARROW_DOWN) {
+                if (E.marks_sel + 1 < b->num_marks) E.marks_sel++;
+            } else if (key == 'k' || key == KEY_ARROW_UP) {
+                if (E.marks_sel > 0) E.marks_sel--;
+            } else if (key == 'g') {
+                E.marks_sel = 0;
+            } else if (key == 'G') {
+                E.marks_sel = b->num_marks - 1;
+            } else if (key == 'l' || key == KEY_ARROW_RIGHT || key == KEY_ENTER) {
+                Mark m = b->marks[E.marks_sel];
+                w->row = (m.row < b->num_lines) ? m.row : (b->num_lines - 1);
+                w->col = m.col;
+                w->pref_col = m.col;
+                E.mode = MODE_NORMAL;
+                clamp_cursor(w, MODE_NORMAL);
+                E.marks_open = false;
+            } else if (key == 'h' || key == KEY_ARROW_LEFT) {
+                buffer_delete_mark(b, E.marks_sel);
+                if (E.marks_sel >= b->num_marks && b->num_marks > 0) {
+                    E.marks_sel = b->num_marks - 1;
+                }
+            }
         }
         return;
     }
