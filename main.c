@@ -6040,6 +6040,7 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         case 'E':
+        case KEY_CTRL_L:
             for (int i = 0; i < eff_count; i++) move_word_end(w, true);
             apply_op_motion(w, E.op_char, sr, sc, false, true, true);
             clear_pending();
@@ -6050,6 +6051,7 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         case 'B':
+        case KEY_CTRL_H:
             for (int i = 0; i < eff_count; i++) move_word_back(w, true);
             apply_op_motion(w, E.op_char, sr, sc, false, false, (w->row != sr || w->col != sc));
             clear_pending();
