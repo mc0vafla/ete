@@ -7,6 +7,7 @@
 #include <regex.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -707,6 +708,201 @@ static void buffer_redo(WinNode *w) {
     undo_state_free(&st);
 }
 
+static uint64_t hash_lines(const Line *lines, size_t num_lines) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < num_lines; i++) {
+        for (size_t j = 0; j < lines[i].len; j++) {
+            h ^= (unsigned char)lines[i].data[j];
+            h *= 1099511628211ULL;
+        }
+        h ^= '\n';
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool buffer_get_undo_path(const Buffer *b, char *out, size_t cap) {
+    if (!b || !b->filename || !b->filename[0]) return false;
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return false;
+
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/.cache", home);
+    mkdir(dir, 0755);
+    snprintf(dir, sizeof(dir), "%s/.cache/ete", home);
+    mkdir(dir, 0755);
+
+    char abs_path[PATH_MAX * 2];
+    char rp[PATH_MAX];
+    if (realpath(b->filename, rp)) {
+        snprintf(abs_path, sizeof(abs_path), "%s", rp);
+    } else if (b->filename[0] == '/') {
+        snprintf(abs_path, sizeof(abs_path), "%s", b->filename);
+    } else {
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof(cwd))) {
+            snprintf(abs_path, sizeof(abs_path), "%s/%s", cwd, b->filename);
+        } else {
+            snprintf(abs_path, sizeof(abs_path), "%s", b->filename);
+        }
+    }
+
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    for (const unsigned char *p = (const unsigned char *)abs_path; *p; p++) {
+        h1 ^= *p;
+        h1 *= 1099511628211ULL;
+        h2 ^= *p;
+        h2 *= 0xbf58476d1ce4e5b9ULL;
+    }
+    int n = snprintf(out, cap, "%s/%016llx%016llx.undo", dir,
+                     (unsigned long long)h1, (unsigned long long)h2);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool undo_write_state(FILE *fp, const UndoState *st) {
+    uint64_t r = (uint64_t)st->row;
+    uint64_t c = (uint64_t)st->col;
+    uint8_t d = st->dirty ? 1 : 0;
+    uint32_t nl = (uint32_t)st->num_lines;
+    if (fwrite(&r, sizeof(r), 1, fp) != 1 ||
+        fwrite(&c, sizeof(c), 1, fp) != 1 ||
+        fwrite(&d, sizeof(d), 1, fp) != 1 ||
+        fwrite(&nl, sizeof(nl), 1, fp) != 1) {
+        return false;
+    }
+    for (size_t i = 0; i < st->num_lines; i++) {
+        uint32_t len = (uint32_t)st->lines[i].len;
+        if (fwrite(&len, sizeof(len), 1, fp) != 1) return false;
+        if (len > 0 && fwrite(st->lines[i].data, 1, len, fp) != len) return false;
+    }
+    return true;
+}
+
+static bool undo_read_state(FILE *fp, UndoState *st, uint64_t disk_hash) {
+    memset(st, 0, sizeof(*st));
+    uint64_t r = 0, c = 0;
+    uint8_t d = 0;
+    uint32_t nl = 0;
+    if (fread(&r, sizeof(r), 1, fp) != 1 ||
+        fread(&c, sizeof(c), 1, fp) != 1 ||
+        fread(&d, sizeof(d), 1, fp) != 1 ||
+        fread(&nl, sizeof(nl), 1, fp) != 1) {
+        return false;
+    }
+    if (nl == 0 || nl > 10000000U) return false;
+    st->lines = malloc((size_t)nl * sizeof(Line));
+    if (!st->lines) return false;
+    st->num_lines = nl;
+    for (uint32_t i = 0; i < nl; i++) {
+        st->lines[i].data = NULL;
+        st->lines[i].len = 0;
+        st->lines[i].cap = 0;
+    }
+    for (uint32_t i = 0; i < nl; i++) {
+        uint32_t len = 0;
+        if (fread(&len, sizeof(len), 1, fp) != 1 || len > 100000000U) {
+            undo_state_free(st);
+            return false;
+        }
+        line_init(&st->lines[i], "", len);
+        if (len > 0 && fread(st->lines[i].data, 1, len, fp) != len) {
+            undo_state_free(st);
+            return false;
+        }
+        st->lines[i].data[len] = '\0';
+    }
+    st->row = (size_t)r;
+    st->col = (size_t)c;
+    st->dirty = (hash_lines(st->lines, st->num_lines) != disk_hash);
+    return true;
+}
+
+static void buffer_save_undo(const Buffer *b) {
+    if (!b || b->read_only || b->dirty) return;
+    char path[PATH_MAX];
+    if (!buffer_get_undo_path(b, path, sizeof(path))) return;
+
+    if (b->undo_top == 0 && b->redo_top == 0) {
+        unlink(path);
+        return;
+    }
+
+    char tmp_path[PATH_MAX + 16];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) return;
+
+    const char magic[8] = {'E','T','E','U','N','D','O','1'};
+    uint64_t fhash = hash_lines(b->lines, b->num_lines);
+    uint32_t utop = (uint32_t)b->undo_top;
+    uint32_t rtop = (uint32_t)b->redo_top;
+
+    bool ok = (fwrite(magic, 1, 8, fp) == 8 &&
+               fwrite(&fhash, sizeof(fhash), 1, fp) == 1 &&
+               fwrite(&utop, sizeof(utop), 1, fp) == 1 &&
+               fwrite(&rtop, sizeof(rtop), 1, fp) == 1);
+    for (size_t i = 0; ok && i < b->undo_top; i++) {
+        ok = undo_write_state(fp, &b->undo_stack[i]);
+    }
+    for (size_t i = 0; ok && i < b->redo_top; i++) {
+        ok = undo_write_state(fp, &b->redo_stack[i]);
+    }
+    if (fclose(fp) != 0) ok = false;
+    if (ok) rename(tmp_path, path);
+    else unlink(tmp_path);
+}
+
+static void buffer_load_undo(Buffer *b) {
+    if (!b || b->read_only) return;
+    char path[PATH_MAX];
+    if (!buffer_get_undo_path(b, path, sizeof(path))) return;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+
+    char magic[8];
+    uint64_t fhash = 0;
+    uint32_t utop = 0, rtop = 0;
+    if (fread(magic, 1, 8, fp) != 8 || memcmp(magic, "ETEUNDO1", 8) != 0 ||
+        fread(&fhash, sizeof(fhash), 1, fp) != 1 ||
+        fread(&utop, sizeof(utop), 1, fp) != 1 ||
+        fread(&rtop, sizeof(rtop), 1, fp) != 1) {
+        fclose(fp);
+        return;
+    }
+
+    uint64_t cur_hash = hash_lines(b->lines, b->num_lines);
+    if (fhash != cur_hash || utop > MAX_UNDO || rtop > MAX_UNDO) {
+        fclose(fp);
+        return;
+    }
+
+    for (size_t i = 0; i < b->undo_top; i++) undo_state_free(&b->undo_stack[i]);
+    b->undo_top = 0;
+    undo_clear_redo(b);
+
+    for (uint32_t i = 0; i < utop; i++) {
+        if (!undo_read_state(fp, &b->undo_stack[b->undo_top], cur_hash)) {
+            for (size_t j = 0; j < b->undo_top; j++) undo_state_free(&b->undo_stack[j]);
+            b->undo_top = 0;
+            fclose(fp);
+            return;
+        }
+        b->undo_top++;
+    }
+    for (uint32_t i = 0; i < rtop; i++) {
+        if (!undo_read_state(fp, &b->redo_stack[b->redo_top], cur_hash)) {
+            for (size_t j = 0; j < b->undo_top; j++) undo_state_free(&b->undo_stack[j]);
+            b->undo_top = 0;
+            undo_clear_redo(b);
+            fclose(fp);
+            return;
+        }
+        b->redo_top++;
+    }
+    fclose(fp);
+}
+
 static void get_file_dir(const char *filename, char *out, size_t cap) {
     out[0] = '\0';
     if (filename && filename[0]) {
@@ -936,6 +1132,7 @@ static void buffer_load_file(Buffer *b, const char *filename) {
     b->undo_top = 0;
     undo_clear_redo(b);
     b->dirty = false;
+    buffer_load_undo(b);
     buffer_init_git_head(b);
     buffer_update_git(b);
     set_status(false, "\"%s\" %zuL", filename, b->num_lines);
@@ -973,6 +1170,7 @@ static bool buffer_save_file(Buffer *b, const char *filename) {
         return false;
     }
     b->dirty = false;
+    buffer_save_undo(b);
     buffer_init_git_head(b);
     buffer_update_git(b);
     set_status(false, "\"%s\" %zuL, %zuB written", b->filename, b->num_lines, total_bytes);
@@ -1151,9 +1349,12 @@ static void clamp_cursor(WinNode *w, EditorMode mode) {
     }
 }
 
-static void move_left(WinNode *w) {
+static void move_left(WinNode *w, EditorMode mode) {
     if (w->col > 0) {
         w->col = utf8_prev(w->buf->lines[w->row].data, w->col);
+    } else if (w->row > 0) {
+        w->row--;
+        w->col = max_col_for_mode(&w->buf->lines[w->row], mode);
     }
     w->pref_col = w->col;
 }
@@ -1164,6 +1365,9 @@ static void move_right(WinNode *w, EditorMode mode) {
     if (w->col < mc) {
         w->col = utf8_next(l->data, l->len, w->col);
         if (w->col > mc) w->col = mc;
+    } else if (w->row + 1 < w->buf->num_lines) {
+        w->row++;
+        w->col = 0;
     }
     w->pref_col = w->col;
 }
@@ -1434,6 +1638,123 @@ static void move_paragraph(WinNode *w, bool forward) {
     clamp_cursor(w, E.mode);
 }
 
+static void wl_copy_text(const char *data, size_t len) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return;
+    }
+    if (pid == 0) {
+        close(pfd[1]);
+        dup2(pfd[0], STDIN_FILENO);
+        close(pfd[0]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        if (len == 0) {
+            execlp("wl-copy", "wl-copy", "--clear", (char *)NULL);
+        } else {
+            execlp("wl-copy", "wl-copy", (char *)NULL);
+        }
+        _exit(127);
+    }
+    close(pfd[0]);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(pfd[1], data + off, len - off);
+        if (w > 0) {
+            off += (size_t)w;
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(pfd[1]);
+    waitpid(pid, NULL, 0);
+}
+
+static char *wl_paste_text(size_t *out_len) {
+    *out_len = 0;
+    int pfd[2];
+    if (pipe(pfd) != 0) return NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        int devnull_in = open("/dev/null", O_RDONLY);
+        if (devnull_in >= 0) {
+            dup2(devnull_in, STDIN_FILENO);
+            close(devnull_in);
+        }
+        int devnull_err = open("/dev/null", O_WRONLY);
+        if (devnull_err >= 0) {
+            dup2(devnull_err, STDERR_FILENO);
+            close(devnull_err);
+        }
+        execlp("wl-paste", "wl-paste", "--no-newline", (char *)NULL);
+        _exit(127);
+    }
+    close(pfd[1]);
+    ABuf ab = {0};
+    char tmp[4096];
+    ssize_t n;
+    while ((n = read(pfd[0], tmp, sizeof(tmp))) != 0) {
+        if (n > 0) {
+            ab_append(&ab, tmp, (size_t)n);
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    close(pfd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        free(ab.buf);
+        return NULL;
+    }
+    if (!ab.buf) {
+        ab.buf = strdup("");
+        if (!ab.buf) die("strdup");
+    }
+    *out_len = ab.len;
+    return ab.buf;
+}
+
+static void sync_yank_from_clipboard(void) {
+    size_t clen = 0;
+    char *clip = wl_paste_text(&clen);
+    if (!clip) return;
+
+    size_t nlen = 0;
+    for (size_t i = 0; i < clen; i++) {
+        if (clip[i] == '\r' && i + 1 < clen && clip[i + 1] == '\n') continue;
+        clip[nlen++] = clip[i];
+    }
+    clip[nlen] = '\0';
+
+    if (E.yank_buf && strlen(E.yank_buf) == nlen &&
+        (nlen == 0 || memcmp(E.yank_buf, clip, nlen) == 0)) {
+        free(clip);
+        return;
+    }
+    free(E.yank_buf);
+    E.yank_buf = clip;
+    E.yank_is_line = false;
+}
+
 static void set_yank(const char *data, size_t len, bool is_line) {
     free(E.yank_buf);
     E.yank_buf = malloc(len + 1);
@@ -1441,6 +1762,7 @@ static void set_yank(const char *data, size_t len, bool is_line) {
     if (len > 0 && data) memcpy(E.yank_buf, data, len);
     E.yank_buf[len] = '\0';
     E.yank_is_line = is_line;
+    wl_copy_text(E.yank_buf, len);
 }
 
 static void yank_lines_range(Buffer *b, size_t sr, size_t er) {
@@ -1453,6 +1775,13 @@ static void yank_lines_range(Buffer *b, size_t sr, size_t er) {
     }
     set_yank(ab.buf ? ab.buf : "", ab.len, true);
     free(ab.buf);
+}
+
+static void yank_entire_file(Buffer *b) {
+    if (!b || b->num_lines == 0) return;
+    yank_lines_range(b, 0, b->num_lines - 1);
+    set_status(false, "Copied entire file (%zu line%s) to clipboard",
+               b->num_lines, b->num_lines == 1 ? "" : "s");
 }
 
 static void delete_lines_range(WinNode *w, size_t sr, size_t er) {
@@ -1528,6 +1857,7 @@ static void delete_char_range(WinNode *w, size_t sr, size_t sc, size_t er, size_
 }
 
 static void paste_yank(WinNode *w, bool before, int count) {
+    sync_yank_from_clipboard();
     if (!E.yank_buf) return;
     Buffer *b = w->buf;
     if (count < 1) count = 1;
@@ -4415,8 +4745,10 @@ static void process_insert_key(int key) {
                 comp_update_ex(1);
             }
             break;
-        case KEY_ESC:
         case KEY_CTRL_C:
+            yank_entire_file(w->buf);
+            break;
+        case KEY_ESC:
             E.comp_open = false;
             E.mode = MODE_NORMAL;
             if (w->col > 0) {
@@ -4437,7 +4769,7 @@ static void process_insert_key(int key) {
             break;
         case KEY_CTRL_H:
         case KEY_ARROW_LEFT:
-            move_left(w);
+            move_left(w, MODE_INSERT);
             break;
         case KEY_CTRL_J:
             E.comp_open = false;
@@ -4772,8 +5104,11 @@ static void process_normal_or_visual_key(int key) {
     size_t sr = w->row, sc = w->col;
 
     switch (key) {
-        case KEY_ESC:
         case KEY_CTRL_C:
+            clear_pending();
+            yank_entire_file(b);
+            break;
+        case KEY_ESC:
             clear_pending();
             E.search_hl_active = false;
             E.mode = MODE_NORMAL;
@@ -4782,8 +5117,8 @@ static void process_normal_or_visual_key(int key) {
 
         case 'h':
         case KEY_ARROW_LEFT:
-            for (int i = 0; i < eff_count; i++) move_left(w);
-            apply_op_motion(w, E.op_char, sr, sc, false, false, (w->col != sc));
+            for (int i = 0; i < eff_count; i++) move_left(w, E.mode);
+            apply_op_motion(w, E.op_char, sr, sc, false, false, (w->row != sr || w->col != sc));
             clear_pending();
             break;
         case 'j':
@@ -4801,11 +5136,10 @@ static void process_normal_or_visual_key(int key) {
         case 'l':
         case KEY_ARROW_RIGHT:
             for (int i = 0; i < eff_count; i++) move_right(w, E.mode);
-            if (E.op_char && w->col == sc && b->lines[w->row].len > 0) {
-
+            if (E.op_char && w->row == sr && w->col == sc && b->lines[w->row].len > 0) {
                 apply_op_motion(w, E.op_char, sr, sc, false, true, true);
             } else {
-                apply_op_motion(w, E.op_char, sr, sc, false, false, (w->col != sc));
+                apply_op_motion(w, E.op_char, sr, sc, false, false, (w->row != sr || w->col != sc));
             }
             clear_pending();
             break;
@@ -5121,11 +5455,13 @@ static void process_normal_or_visual_key(int key) {
             break;
         }
         case 'p':
+            sync_yank_from_clipboard();
             if (E.yank_buf) buffer_push_undo(b, w->row, w->col);
             paste_yank(w, false, eff_count);
             clear_pending();
             break;
         case 'P':
+            sync_yank_from_clipboard();
             if (E.yank_buf) buffer_push_undo(b, w->row, w->col);
             paste_yank(w, true, eff_count);
             clear_pending();
@@ -5304,6 +5640,7 @@ int main(int argc, char **argv) {
     E.term_fd = -1;
     E.term_pid = -1;
 
+    signal(SIGPIPE, SIG_IGN);
     update_window_size();
     enable_raw_mode();
 
@@ -5312,6 +5649,9 @@ int main(int argc, char **argv) {
         term_poll();
         editor_refresh_screen();
         editor_process_keypress();
+    }
+    for (size_t i = 0; i < E.num_buffers; i++) {
+        buffer_save_undo(E.buffers[i]);
     }
     lsp_stop();
     term_close();
