@@ -57,6 +57,8 @@ enum {
     KEY_ARROW_RIGHT,
     KEY_ARROW_UP,
     KEY_ARROW_DOWN,
+    KEY_CTRL_ARROW_LEFT,
+    KEY_CTRL_ARROW_RIGHT,
     KEY_DEL,
     KEY_CTRL_SHIFT_O,
     KEY_CTRL_SHIFT_V,
@@ -393,8 +395,23 @@ static void handle_sigwinch(int sig) {
     winch_received = 1;
 }
 
+static void ensure_tty_fds(void) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        int tty = open("/dev/tty", O_RDWR);
+        if (tty >= 0) {
+            if (!isatty(STDIN_FILENO)) dup2(tty, STDIN_FILENO);
+            if (!isatty(STDOUT_FILENO)) dup2(tty, STDOUT_FILENO);
+            if (tty > 2) close(tty);
+        }
+    }
+}
+
 static void enable_raw_mode(void) {
-    if (tcgetattr(STDIN_FILENO, &E.orig_termios) == -1) die("tcgetattr");
+    ensure_tty_fds();
+    while (tcgetattr(STDIN_FILENO, &E.orig_termios) == -1) {
+        if (errno == EINTR) continue;
+        die("tcgetattr");
+    }
     static bool atexit_reg = false;
     if (!atexit_reg) { atexit(disable_raw_mode); atexit_reg = true; }
 
@@ -550,6 +567,14 @@ static int read_key(void) {
                             return KEY_CTRL_SHIFT_V;
                         }
                     }
+                } else if (fin == 'C' || fin == 'D') {
+                    int n1 = 0, mod = 1;
+                    int parsed = sscanf(cbuf, "%d;%d", &n1, &mod);
+                    if (parsed == 1) mod = n1;
+                    if ((mod - 1) & 4) {
+                        return (fin == 'D') ? KEY_CTRL_ARROW_LEFT : KEY_CTRL_ARROW_RIGHT;
+                    }
+                    return (fin == 'D') ? KEY_ARROW_LEFT : KEY_ARROW_RIGHT;
                 }
             } else {
                 switch (b2) {
@@ -566,6 +591,8 @@ static int read_key(void) {
             switch (b2) {
                 case 'H': return KEY_HOME;
                 case 'F': return KEY_END;
+                case 'c': return KEY_CTRL_ARROW_RIGHT;
+                case 'd': return KEY_CTRL_ARROW_LEFT;
             }
         } else if (b1 == 'h' || b1 == 'H') {
             return KEY_ALT_H;
@@ -5370,6 +5397,14 @@ static void process_insert_key(int key) {
         case KEY_MOUSE:
             handle_mouse_event();
             break;
+        case KEY_CTRL_ARROW_LEFT:
+            E.comp_open = false;
+            move_word_back(w, false);
+            break;
+        case KEY_CTRL_ARROW_RIGHT:
+            E.comp_open = false;
+            move_word_forward(w, false, false);
+            break;
         case KEY_CTRL_H:
         case KEY_ARROW_LEFT:
             move_left(w, MODE_INSERT);
@@ -5718,6 +5753,19 @@ static void process_normal_or_visual_key(int key) {
             clamp_cursor(w, MODE_NORMAL);
             break;
 
+        case KEY_CTRL_ARROW_LEFT:
+            for (int i = 0; i < eff_count; i++) move_word_back(w, false);
+            apply_op_motion(w, E.op_char, sr, sc, false, false, (w->row != sr || w->col != sc));
+            clear_pending();
+            break;
+        case KEY_CTRL_ARROW_RIGHT:
+            for (int i = 0; i < eff_count; i++) {
+                bool op_last = (E.op_char != 0 && i == eff_count - 1);
+                move_word_forward(w, false, op_last);
+            }
+            apply_op_motion(w, E.op_char, sr, sc, false, false, (w->row != sr || w->col != sc));
+            clear_pending();
+            break;
         case 'h':
         case KEY_ARROW_LEFT:
             for (int i = 0; i < eff_count; i++) move_left(w, E.mode);
@@ -6198,6 +6246,8 @@ static void term_send_key(int key) {
     else if (key == KEY_ARROW_DOWN) { memcpy(seq, "\x1b[B", 3); slen = 3; }
     else if (key == KEY_ARROW_RIGHT) { memcpy(seq, "\x1b[C", 3); slen = 3; }
     else if (key == KEY_ARROW_LEFT) { memcpy(seq, "\x1b[D", 3); slen = 3; }
+    else if (key == KEY_CTRL_ARROW_LEFT) { memcpy(seq, "\x1b[1;5D", 6); slen = 6; }
+    else if (key == KEY_CTRL_ARROW_RIGHT) { memcpy(seq, "\x1b[1;5C", 6); slen = 6; }
     else if (key >= 0 && key < 256) { seq[0] = (char)key; slen = 1; }
     if (slen > 0) {
         ssize_t r = write(E.term_fd, seq, slen);
@@ -6281,13 +6331,39 @@ static void editor_process_keypress(void) {
     }
 }
 
+static void decode_file_arg(const char *arg, char *out, size_t cap) {
+    if (!arg || !arg[0]) {
+        out[0] = '\0';
+        return;
+    }
+    const char *p = arg;
+    if (strncmp(p, "file://", 7) == 0) {
+        p += 7;
+        if (strncmp(p, "localhost/", 10) == 0) p += 9;
+    }
+    size_t j = 0;
+    while (*p && j + 1 < cap) {
+        if (strncmp(arg, "file://", 7) == 0 && p[0] == '%' &&
+            isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+            char hx[3] = {p[1], p[2], '\0'};
+            out[j++] = (char)strtol(hx, NULL, 16);
+            p += 3;
+        } else {
+            out[j++] = *p++;
+        }
+    }
+    out[j] = '\0';
+}
+
 int main(int argc, char **argv) {
     memset(&E, 0, sizeof(E));
     E.mode = MODE_NORMAL;
 
     Buffer *b = buffer_create();
-    if (argc >= 2) {
-        buffer_load_file(b, argv[1]);
+    if (argc >= 2 && argv[1][0]) {
+        char fpath[PATH_MAX];
+        decode_file_arg(argv[1], fpath, sizeof(fpath));
+        if (fpath[0]) buffer_load_file(b, fpath);
     }
     E.root = win_create_leaf(b);
     E.cur_win = E.root;
@@ -6298,6 +6374,8 @@ int main(int argc, char **argv) {
     E.term_pid = -1;
 
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGTTIN, SIG_IGN);
+    signal(SIGTTOU, SIG_IGN);
     update_window_size();
     enable_raw_mode();
 
