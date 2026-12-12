@@ -374,7 +374,7 @@ static void ab_printf(ABuf *ab, const char *fmt, ...) {
 
 static void disable_raw_mode(void) {
     if (E.raw_enabled) {
-        write(STDOUT_FILENO, "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[2 q\x1b[?25h\x1b[0m\x1b[?1049l", 48);
+        write(STDOUT_FILENO, "\x1b[>4;0m\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[2 q\x1b[?25h\x1b[0m\x1b[?1049l", 55);
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &E.orig_termios);
         E.raw_enabled = false;
     }
@@ -426,7 +426,7 @@ static void enable_raw_mode(void) {
 
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1) die("tcsetattr");
     E.raw_enabled = true;
-    write(STDOUT_FILENO, "\x1b[?1049h\x1b[2J\x1b[H\x1b[2 q\x1b[?1000h\x1b[?1002h\x1b[?1006h", 44);
+    write(STDOUT_FILENO, "\x1b[?1049h\x1b[2J\x1b[H\x1b[2 q\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[>4;1m", 51);
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -545,28 +545,38 @@ static int read_key(void) {
                         case '8': return KEY_END;
                     }
                 } else if (fin == 'u') {
-                    int cp = 0, mod = 1;
-                    if (sscanf(cbuf, "%d;%d", &cp, &mod) >= 1) {
-                        if ((cp == 79 || cp == 111) && (mod & 4)) {
-                            if ((mod & 1) || cp == 79) return KEY_CTRL_SHIFT_O;
+                    int cp = atoi(cbuf);
+                    char *semi = strchr(cbuf, ';');
+                    int mod = semi ? atoi(semi + 1) : 1;
+                    if (cp > 0) {
+                        int m = mod > 0 ? mod - 1 : 0;
+                        if ((cp == 79 || cp == 111) && (m & 4)) {
+                            if ((m & 1) || cp == 79) return KEY_CTRL_SHIFT_O;
                             return KEY_CTRL_O;
                         }
-                        if ((cp == 86 || cp == 118) && ((mod - 1) & 4) && (((mod - 1) & 1) || cp == 86)) {
+                        if ((cp == 86 || cp == 118) && (m & 4) && ((m & 1) || cp == 86)) {
                             return KEY_CTRL_SHIFT_V;
                         }
-                        if ((cp == 104 || cp == 72) && (mod & 2)) return KEY_ALT_H;
-                        if ((cp == 108 || cp == 76) && (mod & 2)) return KEY_ALT_L;
+                        if ((cp == 104 || cp == 72) && (m & 2)) return KEY_ALT_H;
+                        if ((cp == 108 || cp == 76) && (m & 2)) return KEY_ALT_L;
+                        if (cp == 27 && m == 0) return KEY_ESC;
+                        if (cp == 9 && m == 0) return KEY_TAB;
+                        if (cp == 13 && m == 0) return KEY_ENTER;
+                        if (cp == 127 && m == 0) return KEY_BACKSPACE;
+                        if ((m & 4) && !(m & 2) && cp >= 'a' && cp <= 'z') return CTRL_KEY(cp);
                     }
                 } else if (fin == '~') {
                     int k = 0, mod = 1, cp = 0;
                     if (sscanf(cbuf, "%d;%d;%d", &k, &mod, &cp) == 3 && k == 27) {
-                        if ((cp == 79 || cp == 111) && (mod & 4)) {
-                            if ((mod & 1) || cp == 79) return KEY_CTRL_SHIFT_O;
+                        int m = mod > 0 ? mod - 1 : 0;
+                        if ((cp == 79 || cp == 111) && (m & 4)) {
+                            if ((m & 1) || cp == 79) return KEY_CTRL_SHIFT_O;
                             return KEY_CTRL_O;
                         }
-                        if ((cp == 86 || cp == 118) && ((mod - 1) & 4) && (((mod - 1) & 1) || cp == 86)) {
+                        if ((cp == 86 || cp == 118) && (m & 4) && ((m & 1) || cp == 86)) {
                             return KEY_CTRL_SHIFT_V;
                         }
+                        if ((m & 4) && !(m & 2) && cp >= 'a' && cp <= 'z') return CTRL_KEY(cp);
                     }
                 } else if (fin == 'C' || fin == 'D') {
                     int n1 = 0, mod = 1;
