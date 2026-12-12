@@ -374,7 +374,7 @@ static void ab_printf(ABuf *ab, const char *fmt, ...) {
 
 static void disable_raw_mode(void) {
     if (E.raw_enabled) {
-        write(STDOUT_FILENO, "\x1b[>4;0m\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[2 q\x1b[?25h\x1b[0m\x1b[?1049l", 55);
+        write(STDOUT_FILENO, "\x1b[<u\x1b[>4;0m\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[2 q\x1b[?25h\x1b[0m\x1b[?1049l", 59);
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &E.orig_termios);
         E.raw_enabled = false;
     }
@@ -426,7 +426,7 @@ static void enable_raw_mode(void) {
 
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1) die("tcsetattr");
     E.raw_enabled = true;
-    write(STDOUT_FILENO, "\x1b[?1049h\x1b[2J\x1b[H\x1b[2 q\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[>4;1m", 51);
+    write(STDOUT_FILENO, "\x1b[?1049h\x1b[2J\x1b[H\x1b[2 q\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[>4;2m\x1b[>1u", 56);
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -559,11 +559,21 @@ static int read_key(void) {
                         }
                         if ((cp == 104 || cp == 72) && (m & 2)) return KEY_ALT_H;
                         if ((cp == 108 || cp == 76) && (m & 2)) return KEY_ALT_L;
-                        if (cp == 27 && m == 0) return KEY_ESC;
+                        if (cp == 27) return KEY_ESC;
                         if (cp == 9 && m == 0) return KEY_TAB;
                         if (cp == 13 && m == 0) return KEY_ENTER;
                         if (cp == 127 && m == 0) return KEY_BACKSPACE;
-                        if ((m & 4) && !(m & 2) && cp >= 'a' && cp <= 'z') return CTRL_KEY(cp);
+                        if ((m & 4) && !(m & 2)) {
+                            if (cp >= 'a' && cp <= 'z') return CTRL_KEY(cp);
+                            if (cp >= 'A' && cp <= 'Z') return CTRL_KEY(cp - 'A' + 'a');
+                            if (cp == '[') return KEY_ESC;
+                            if (cp == '\\') return 28;
+                            if (cp == ']') return 29;
+                            if (cp == '^' || cp == '6') return 30;
+                            if (cp == '_' || cp == '/') return 31;
+                            if (cp == ' ') return KEY_NULL;
+                        }
+                        if (!(m & 4) && !(m & 2) && cp >= 32 && cp < 127) return cp;
                     }
                 } else if (fin == '~') {
                     int k = 0, mod = 1, cp = 0;
