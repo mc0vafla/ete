@@ -56,6 +56,7 @@ enum {
     KEY_ARROW_DOWN,
     KEY_DEL,
     KEY_CTRL_SHIFT_O,
+    KEY_CTRL_SHIFT_V,
     KEY_ALT_H,
     KEY_ALT_L,
     KEY_HOME,
@@ -266,6 +267,9 @@ static volatile sig_atomic_t winch_received = 0;
 static void term_poll(void);
 static void lsp_poll(void);
 static void editor_refresh_screen(void);
+static void clear_pending(void);
+static void visual_delete_selection(void);
+static void lsp_did_change(Buffer *b);
 static void handle_mouse_event(void);
 
 static void die(const char *msg) {
@@ -506,6 +510,9 @@ static int read_key(void) {
                             if ((mod & 1) || cp == 79) return KEY_CTRL_SHIFT_O;
                             return KEY_CTRL_O;
                         }
+                        if ((cp == 86 || cp == 118) && ((mod - 1) & 4) && (((mod - 1) & 1) || cp == 86)) {
+                            return KEY_CTRL_SHIFT_V;
+                        }
                         if ((cp == 104 || cp == 72) && (mod & 2)) return KEY_ALT_H;
                         if ((cp == 108 || cp == 76) && (mod & 2)) return KEY_ALT_L;
                     }
@@ -515,6 +522,9 @@ static int read_key(void) {
                         if ((cp == 79 || cp == 111) && (mod & 4)) {
                             if ((mod & 1) || cp == 79) return KEY_CTRL_SHIFT_O;
                             return KEY_CTRL_O;
+                        }
+                        if ((cp == 86 || cp == 118) && ((mod - 1) & 4) && (((mod - 1) & 1) || cp == 86)) {
+                            return KEY_CTRL_SHIFT_V;
                         }
                     }
                 }
@@ -1925,6 +1935,75 @@ static void paste_yank(WinNode *w, bool before, int count) {
         b->dirty = true; b->edit_seq++;
         clamp_cursor(w, MODE_NORMAL);
     }
+}
+
+static void paste_clipboard_any_mode(void) {
+    sync_yank_from_clipboard();
+    if (!E.yank_buf || !E.yank_buf[0]) return;
+
+    if (E.mode == MODE_COMMAND || E.mode == MODE_SEARCH) {
+        for (const char *p = E.yank_buf; *p && E.cmd_len + 1 < sizeof(E.cmd_buf); p++) {
+            if (*p == '\n' || *p == '\r') break;
+            E.cmd_buf[E.cmd_len++] = *p;
+        }
+        E.cmd_buf[E.cmd_len] = '\0';
+        return;
+    }
+
+    WinNode *w = E.cur_win;
+    Buffer *b = w->buf;
+
+    if (E.mode == MODE_INSERT) {
+        E.comp_open = false;
+        const char *p = E.yank_buf;
+        const char *nl = strchr(p, '\n');
+        if (!nl) {
+            size_t len = strlen(p);
+            line_insert_bytes(&b->lines[w->row], w->col, p, len);
+            w->col += len;
+        } else {
+            Line *cur = &b->lines[w->row];
+            size_t tail_len = cur->len - w->col;
+            char *tail = tail_len ? strdup(cur->data + w->col) : strdup("");
+            cur->len = w->col;
+            cur->data[w->col] = '\0';
+            line_insert_bytes(cur, w->col, p, (size_t)(nl - p));
+            p = nl + 1;
+            size_t cur_r = w->row;
+            while ((nl = strchr(p, '\n')) != NULL) {
+                cur_r++;
+                buffer_insert_line(b, cur_r, p, (size_t)(nl - p));
+                p = nl + 1;
+            }
+            cur_r++;
+            size_t last_len = strlen(p);
+            buffer_insert_line(b, cur_r, p, last_len);
+            if (tail_len > 0) {
+                line_insert_bytes(&b->lines[cur_r], last_len, tail, tail_len);
+            }
+            free(tail);
+            w->row = cur_r;
+            w->col = last_len;
+        }
+        w->pref_col = w->col;
+        b->dirty = true;
+        b->edit_seq++;
+        clamp_cursor(w, MODE_INSERT);
+        lsp_did_change(b);
+        return;
+    }
+
+    if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE) {
+        clear_pending();
+        buffer_push_undo(b, w->row, w->col);
+        visual_delete_selection();
+        paste_yank(w, true, 1);
+        return;
+    }
+
+    clear_pending();
+    buffer_push_undo(b, w->row, w->col);
+    paste_yank(w, false, 1);
 }
 
 static void visual_yank_selection(void) {
@@ -4371,6 +4450,14 @@ static void tree_process_key(int key) {
         handle_mouse_event();
         return;
     }
+    if (key == KEY_CTRL_SHIFT_V) {
+        sync_yank_from_clipboard();
+        if (E.yank_buf && E.yank_buf[0] && E.term_fd >= 0) {
+            ssize_t r = write(E.term_fd, E.yank_buf, strlen(E.yank_buf));
+            (void)r;
+        }
+        return;
+    }
     if (key == KEY_CTRL_N || key == KEY_ESC || key == 'q') {
         E.tree_open = false;
         E.tree_focused = false;
@@ -5612,6 +5699,11 @@ static void editor_process_keypress(void) {
 
     if (E.term_open && E.term_focused) {
         term_send_key(key);
+        return;
+    }
+
+    if (key == KEY_CTRL_SHIFT_V) {
+        paste_clipboard_any_mode();
         return;
     }
 
