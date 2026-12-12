@@ -2697,6 +2697,45 @@ static void cmd_out_close(void) {
     E.cmd_out_open = false;
 }
 
+static void strip_ansi_in_place(char *s) {
+    char *dst = s;
+    const char *src = s;
+    while (*src) {
+        unsigned char c = (unsigned char)*src;
+        if (c == 0x1b) {
+            src++;
+            if (*src == '[') {
+                src++;
+                while (*src && ((unsigned char)*src < 0x40 || (unsigned char)*src > 0x7E)) {
+                    src++;
+                }
+                if (*src) src++;
+            } else if (*src == ']' || *src == 'P' || *src == 'X' || *src == '^' || *src == '_') {
+                src++;
+                while (*src) {
+                    if ((unsigned char)*src == 0x07) {
+                        src++;
+                        break;
+                    }
+                    if ((unsigned char)*src == 0x1b && src[1] == '\\') {
+                        src += 2;
+                        break;
+                    }
+                    src++;
+                }
+            } else if (*src == '(' || *src == ')' || *src == '*' || *src == '+' || *src == '#') {
+                src++;
+                if (*src) src++;
+            } else if (*src) {
+                src++;
+            }
+        } else {
+            *dst++ = *src++;
+        }
+    }
+    *dst = '\0';
+}
+
 static void execute_shell_cmd(const char *cmd) {
     while (*cmd == ' ') cmd++;
     if (!cmd[0]) return;
@@ -2739,6 +2778,7 @@ static void execute_shell_cmd(const char *cmd) {
             while (llen > 0 && (line[llen - 1] == '\n' || line[llen - 1] == '\r')) {
                 line[--llen] = '\0';
             }
+            strip_ansi_in_place(line);
             if (E.cmd_out_count == cap) {
                 cap *= 2;
                 E.cmd_out_lines = realloc(E.cmd_out_lines, cap * sizeof(char *));
