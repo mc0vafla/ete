@@ -144,6 +144,7 @@ typedef struct WinNode {
     size_t pref_col;
     size_t row_off;
     size_t col_off;
+    size_t sub_row_off;
 
     int top;
     int left;
@@ -3578,34 +3579,117 @@ static bool is_cell_selected(const WinNode *w, size_t r, size_t c) {
     return false;
 }
 
+static void line_pos_to_wrap_coords(const Line *l, size_t byte_col, int text_cols,
+                                    size_t *out_wrow, int *out_wcol) {
+    if (text_cols < 1) text_cols = 1;
+    if (byte_col > l->len) byte_col = l->len;
+    size_t wrow = 0;
+    int wcol = 0;
+    size_t vcol = 0;
+    for (size_t i = 0; i < byte_col; ) {
+        if (l->data[i] == '\t') {
+            size_t adv = TAB_WIDTH - (vcol % TAB_WIDTH);
+            for (size_t s = 0; s < adv; s++) {
+                if (wcol >= text_cols) {
+                    wrow++;
+                    wcol = 0;
+                }
+                wcol++;
+                vcol++;
+            }
+            i++;
+        } else {
+            if (wcol >= text_cols) {
+                wrow++;
+                wcol = 0;
+            }
+            wcol++;
+            vcol++;
+            i = utf8_next(l->data, l->len, i);
+        }
+    }
+    if (wcol >= text_cols) {
+        wrow++;
+        wcol = 0;
+    }
+    *out_wrow = wrow;
+    *out_wcol = wcol;
+}
+
+static size_t line_wrap_rows(const Line *l, int text_cols) {
+    if (text_cols < 1) text_cols = 1;
+    if (l->len == 0) return 1;
+    size_t wrow = 0;
+    int wcol = 0;
+    size_t vcol = 0;
+    for (size_t i = 0; i < l->len; ) {
+        if (l->data[i] == '\t') {
+            size_t adv = TAB_WIDTH - (vcol % TAB_WIDTH);
+            for (size_t s = 0; s < adv; s++) {
+                if (wcol >= text_cols) {
+                    wrow++;
+                    wcol = 0;
+                }
+                wcol++;
+                vcol++;
+            }
+            i++;
+        } else {
+            if (wcol >= text_cols) {
+                wrow++;
+                wcol = 0;
+            }
+            wcol++;
+            vcol++;
+            i = utf8_next(l->data, l->len, i);
+        }
+    }
+    return wrow + 1;
+}
+
 static void scroll_window(WinNode *w, EditorMode mode) {
+    (void)mode;
     int text_rows = w->height - 1;
     if (text_rows < 1) text_rows = 1;
     int gw = gutter_width(w->buf);
     int text_cols = w->width - gw;
     if (text_cols < 1) text_cols = 1;
 
-    if (w->row < w->row_off) w->row_off = w->row;
-    if (w->row >= w->row_off + (size_t)text_rows) {
-        w->row_off = w->row - (size_t)text_rows + 1;
+    w->col_off = 0;
+    if (w->row < w->row_off) {
+        w->row_off = w->row;
+        w->sub_row_off = 0;
     }
 
-    Line *l = &w->buf->lines[w->row];
-    size_t vcol = 0;
-    for (size_t i = 0; i < w->col && i < l->len; ) {
-        if (l->data[i] == '\t') {
-            vcol += TAB_WIDTH - (vcol % TAB_WIDTH);
-            i++;
-        } else {
-            vcol++;
-            i = utf8_next(l->data, l->len, i);
+    size_t cwrow = 0;
+    int cwcol = 0;
+    line_pos_to_wrap_coords(&w->buf->lines[w->row], w->col, text_cols, &cwrow, &cwcol);
+
+    if (w->row == w->row_off && cwrow < w->sub_row_off) {
+        w->sub_row_off = cwrow;
+    }
+
+    while (w->row_off < w->row) {
+        size_t y_dist = cwrow;
+        size_t first_rows = line_wrap_rows(&w->buf->lines[w->row_off], text_cols);
+        size_t first_vis = (first_rows > w->sub_row_off) ? (first_rows - w->sub_row_off) : 0;
+        y_dist += first_vis;
+        for (size_t r = w->row_off + 1; r < w->row; r++) {
+            y_dist += line_wrap_rows(&w->buf->lines[r], text_cols);
+            if (y_dist >= (size_t)text_rows) break;
         }
+        if (y_dist < (size_t)text_rows) break;
+        w->row_off++;
+        w->sub_row_off = 0;
     }
-    (void)mode;
 
-    if (vcol < w->col_off) w->col_off = vcol;
-    if (vcol >= w->col_off + (size_t)text_cols) {
-        w->col_off = vcol - (size_t)text_cols + 1;
+    if (w->row_off == w->row) {
+        if (cwrow < w->sub_row_off) w->sub_row_off = cwrow;
+        if (cwrow >= w->sub_row_off + (size_t)text_rows) {
+            w->sub_row_off = cwrow - (size_t)text_rows + 1;
+        }
+    } else {
+        w->sub_row_off = 0;
     }
 }
 
@@ -3636,27 +3720,19 @@ static void render_window(ABuf *ab, WinNode *node) {
     int text_cols = w->width - gw;
     if (text_cols < 1) text_cols = 1;
 
-    for (int y = 0; y < text_rows; y++) {
-        size_t filerow = w->row_off + (size_t)y;
-        ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
-
+    int y = 0;
+    size_t filerow = w->row_off;
+    size_t skip_sub = w->sub_row_off;
+    while (y < text_rows) {
         if (filerow >= b->num_lines) {
+            ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
             ab_append(ab, "\x1b[38;5;60m~", 12);
             for (int k = 1; k < w->width; k++) ab_append(ab, " ", 1);
             ab_append(ab, "\x1b[0m", 4);
+            y++;
+            filerow++;
             continue;
         }
-
-        int dsev = (E.lsp_active && w == E.cur_win) ? diag_severity_for_line(filerow) : 0;
-        char gm = (b->git_marks && filerow < b->git_marks_cap) ? b->git_marks[filerow] : 0;
-        if (dsev == 1) ab_str(ab, "\x1b[31;1mE\x1b[0m");
-        else if (dsev == 2) ab_str(ab, "\x1b[33mW\x1b[0m");
-        else if (gm == '+') ab_str(ab, "\x1b[38;5;77;1m+\x1b[0m");
-        else if (gm == '~') ab_str(ab, "\x1b[38;5;75;1m~\x1b[0m");
-        else if (gm == '-') ab_str(ab, "\x1b[38;5;203;1m-\x1b[0m");
-        else ab_str(ab, " ");
-        const char *num_col = (filerow == w->row && w == E.cur_win) ? "\x1b[38;5;220;1m" : "\x1b[38;5;243m";
-        ab_printf(ab, "%s%*zu \x1b[0m", num_col, gw - 2, filerow + 1);
 
         Line *l = &b->lines[filerow];
         char hl_pat[512];
@@ -3681,6 +3757,7 @@ static void render_window(ABuf *ab, WinNode *node) {
             }
         }
 
+        size_t sub_row = 0;
         int printed_cols = 0;
         size_t vcol = 0;
         size_t i = 0;
@@ -3691,8 +3768,24 @@ static void render_window(ABuf *ab, WinNode *node) {
         bool in_cmt = false;
         size_t tok_end = 0;
         const char *cur_col = NULL;
+        bool row_started = false;
 
-        while (i < l->len && printed_cols < text_cols) {
+        if (skip_sub == 0) {
+            ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
+            int dsev = (E.lsp_active && w == E.cur_win) ? diag_severity_for_line(filerow) : 0;
+            char gm = (b->git_marks && filerow < b->git_marks_cap) ? b->git_marks[filerow] : 0;
+            if (dsev == 1) ab_str(ab, "\x1b[31;1mE\x1b[0m");
+            else if (dsev == 2) ab_str(ab, "\x1b[33mW\x1b[0m");
+            else if (gm == '+') ab_str(ab, "\x1b[38;5;77;1m+\x1b[0m");
+            else if (gm == '~') ab_str(ab, "\x1b[38;5;75;1m~\x1b[0m");
+            else if (gm == '-') ab_str(ab, "\x1b[38;5;203;1m-\x1b[0m");
+            else ab_str(ab, " ");
+            const char *num_col = (filerow == w->row && w == E.cur_win) ? "\x1b[38;5;220;1m" : "\x1b[38;5;243m";
+            ab_printf(ab, "%s%*zu \x1b[0m", num_col, gw - 2, filerow + 1);
+            row_started = true;
+        }
+
+        while (i < l->len && y < text_rows) {
             bool sel = is_cell_selected(w, filerow, i);
             bool hl = false;
             for (int h = 0; h < hl_count; h++) {
@@ -3706,19 +3799,49 @@ static void render_window(ABuf *ab, WinNode *node) {
 
             if (l->data[i] == '\t') {
                 size_t adv = TAB_WIDTH - (vcol % TAB_WIDTH);
-                for (size_t s = 0; s < adv && printed_cols < text_cols; s++) {
-                    if (vcol >= w->col_off) {
+                for (size_t s = 0; s < adv && y < text_rows; s++) {
+                    if (printed_cols >= text_cols) {
+                        if (sub_row >= skip_sub) {
+                            if (in_sel) { ab_append(ab, "\x1b[0m", 4); in_sel = false; }
+                            y++;
+                            if (y >= text_rows) break;
+                        }
+                        sub_row++;
+                        printed_cols = 0;
+                        row_started = false;
+                    }
+                    if (sub_row >= skip_sub) {
+                        if (!row_started) {
+                            ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
+                            for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
+                            row_started = true;
+                        }
                         if (sel && !in_sel) { ab_append(ab, "\x1b[48;5;24;38;5;255m", 19); in_sel = true; }
                         else if (!sel && in_sel) { ab_append(ab, "\x1b[0m", 4); in_sel = false; }
                         if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
                         ab_append(ab, " ", 1);
                         if (!sel && hl) ab_append(ab, "\x1b[0m", 4);
-                        printed_cols++;
                     }
+                    printed_cols++;
                     vcol++;
                 }
             } else {
-                if (vcol >= w->col_off) {
+                if (printed_cols >= text_cols) {
+                    if (sub_row >= skip_sub) {
+                        if (in_sel) { ab_append(ab, "\x1b[0m", 4); in_sel = false; }
+                        y++;
+                        if (y >= text_rows) break;
+                    }
+                    sub_row++;
+                    printed_cols = 0;
+                    row_started = false;
+                }
+                if (sub_row >= skip_sub) {
+                    if (!row_started) {
+                        ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
+                        for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
+                        row_started = true;
+                    }
                     if (sel && !in_sel) { ab_append(ab, "\x1b[48;5;24;38;5;255m", 19); in_sel = true; }
                     else if (!sel && in_sel) { ab_append(ab, "\x1b[0m", 4); in_sel = false; }
                     if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
@@ -3729,23 +3852,34 @@ static void render_window(ABuf *ab, WinNode *node) {
                         ab_append(ab, l->data + i, next_i - i);
                     }
                     if (!sel && (hl || cur_col)) ab_append(ab, "\x1b[0m", 4);
-                    printed_cols++;
                 }
+                printed_cols++;
                 vcol++;
             }
             i = next_i;
         }
 
-        if (w == E.cur_win && E.mode == MODE_VISUAL_LINE && is_cell_selected(w, filerow, 0) && printed_cols == 0) {
-            ab_append(ab, "\x1b[48;5;24;38;5;255m \x1b[0m", 24);
-            printed_cols = 1;
-            in_sel = false;
+        if (y < text_rows) {
+            if (!row_started) {
+                ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
+                for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
+            }
+            if (w == E.cur_win && E.mode == MODE_VISUAL_LINE && is_cell_selected(w, filerow, 0) && printed_cols == 0) {
+                ab_append(ab, "\x1b[48;5;24;38;5;255m \x1b[0m", 24);
+                printed_cols = 1;
+                in_sel = false;
+            }
+            if (in_sel) ab_append(ab, "\x1b[0m", 4);
+            for (int k = printed_cols; k < text_cols; k++) {
+                ab_append(ab, " ", 1);
+            }
+            y++;
+        } else if (in_sel) {
+            ab_append(ab, "\x1b[0m", 4);
         }
-        if (in_sel) ab_append(ab, "\x1b[0m", 4);
 
-        for (int k = printed_cols; k < text_cols; k++) {
-            ab_append(ab, " ", 1);
-        }
+        filerow++;
+        skip_sub = 0;
     }
 
     int srow = w->top + text_rows + 1;
@@ -5193,20 +5327,21 @@ static void editor_refresh_screen(void) {
         ab_printf(&ab, "\x1b[6 q\x1b[%d;%dH", E.term_cy + 1, E.term_left + E.term_cx + 1);
     } else {
         WinNode *w = E.cur_win;
-        Line *l = &w->buf->lines[w->row];
-        size_t vcol = 0;
-        for (size_t i = 0; i < w->col && i < l->len; ) {
-            if (l->data[i] == '\t') {
-                vcol += TAB_WIDTH - (vcol % TAB_WIDTH);
-                i++;
-            } else {
-                vcol++;
-                i = utf8_next(l->data, l->len, i);
+        int gw = gutter_width(w->buf);
+        int text_cols = (w->width > gw) ? (w->width - gw) : 1;
+        size_t cwrow = 0;
+        int cwcol = 0;
+        line_pos_to_wrap_coords(&w->buf->lines[w->row], w->col, text_cols, &cwrow, &cwcol);
+        size_t y_pos = cwrow - w->sub_row_off;
+        if (w->row > w->row_off) {
+            size_t first_rows = line_wrap_rows(&w->buf->lines[w->row_off], text_cols);
+            y_pos = (first_rows > w->sub_row_off ? first_rows - w->sub_row_off : 0) + cwrow;
+            for (size_t r = w->row_off + 1; r < w->row; r++) {
+                y_pos += line_wrap_rows(&w->buf->lines[r], text_cols);
             }
         }
-        int gw = gutter_width(w->buf);
-        int cy = w->top + (int)(w->row - w->row_off) + 1;
-        int cx = w->left + gw + (int)(vcol - w->col_off) + 1;
+        int cy = w->top + (int)y_pos + 1;
+        int cx = w->left + gw + cwcol + 1;
         const char *cshape = (E.mode == MODE_INSERT) ? "\x1b[6 q" : "\x1b[2 q";
         render_comp_popup(&ab, cy, cx);
         ab_printf(&ab, "%s\x1b[%d;%dH", cshape, cy, cx);
@@ -5311,21 +5446,59 @@ static void mouse_coords_to_pos(WinNode *w, int mx, int my, size_t *out_row, siz
     int rel_y = my - w->top;
     if (rel_y < 0) rel_y = 0;
     if (rel_y >= w->height - 1) rel_y = w->height - 2;
-    size_t target_row = w->row_off + (size_t)rel_y;
-    if (target_row >= w->buf->num_lines) target_row = w->buf->num_lines - 1;
 
     int gw = gutter_width(w->buf);
+    int text_cols = (w->width > gw) ? (w->width - gw) : 1;
     int click_vcol = mx - w->left - gw;
     if (click_vcol < 0) click_vcol = 0;
-    size_t want_vcol = w->col_off + (size_t)click_vcol;
+
+    size_t target_row = w->row_off;
+    size_t target_sub = w->sub_row_off;
+    int cur_y = 0;
+    while (target_row < w->buf->num_lines) {
+        size_t nrows = line_wrap_rows(&w->buf->lines[target_row], text_cols);
+        size_t avail = (nrows > target_sub) ? (nrows - target_sub) : 1;
+        if (cur_y + (int)avail > rel_y) {
+            target_sub += (size_t)(rel_y - cur_y);
+            break;
+        }
+        cur_y += (int)avail;
+        if (target_row + 1 >= w->buf->num_lines) {
+            target_sub = nrows - 1;
+            break;
+        }
+        target_row++;
+        target_sub = 0;
+    }
+    if (target_row >= w->buf->num_lines) target_row = w->buf->num_lines - 1;
 
     Line *l = &w->buf->lines[target_row];
+    size_t wrow = 0;
+    int wcol = 0;
     size_t vcol = 0, byte_col = 0;
-    while (byte_col < l->len && vcol < want_vcol) {
+    while (byte_col < l->len) {
+        if (wrow == target_sub && wcol >= click_vcol) break;
+        if (wrow > target_sub) break;
         if (l->data[byte_col] == '\t') {
-            vcol += TAB_WIDTH - (vcol % TAB_WIDTH);
+            size_t adv = TAB_WIDTH - (vcol % TAB_WIDTH);
+            for (size_t s = 0; s < adv; s++) {
+                if (wcol >= text_cols) {
+                    wrow++;
+                    wcol = 0;
+                }
+                if (wrow > target_sub) break;
+                wcol++;
+                vcol++;
+            }
+            if (wrow > target_sub) break;
             byte_col++;
         } else {
+            if (wcol >= text_cols) {
+                wrow++;
+                wcol = 0;
+            }
+            if (wrow > target_sub) break;
+            wcol++;
             vcol++;
             byte_col = utf8_next(l->data, l->len, byte_col);
         }
