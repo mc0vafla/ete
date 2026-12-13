@@ -2539,7 +2539,7 @@ static bool parse_sub_segment(const char **p, char delim, char *out, size_t out_
     return false;
 }
 
-static void execute_substitute(const char *cmd, bool all_lines) {
+static void execute_substitute(const char *cmd, bool all_lines, bool default_global) {
     if (!cmd[0]) {
         set_status(true, "E471: Argument required");
         return;
@@ -2553,7 +2553,7 @@ static void execute_substitute(const char *cmd, bool all_lines) {
     }
     parse_sub_segment(&cmd, delim, repl, sizeof(repl));
 
-    bool global = false;
+    bool global = default_global;
     bool icase = pat_is_icase(pat);
     for (const char *f = cmd; *f; f++) {
         if (*f == 'g') global = true;
@@ -2569,6 +2569,16 @@ static void execute_substitute(const char *cmd, bool all_lines) {
     Buffer *b = E.cur_win->buf;
     size_t r_start = all_lines ? 0 : E.cur_win->row;
     size_t r_end = all_lines ? (b->num_lines - 1) : E.cur_win->row;
+    bool vis_char = false;
+    size_t vis_sc = 0, vis_ec = 0;
+    if (E.prev_mode == MODE_VISUAL_LINE) {
+        visual_line_bounds(&r_start, &r_end);
+        if (r_end >= b->num_lines) r_end = b->num_lines - 1;
+    } else if (E.prev_mode == MODE_VISUAL) {
+        visual_char_bounds(&r_start, &vis_sc, &r_end, &vis_ec);
+        if (r_end >= b->num_lines) r_end = b->num_lines - 1;
+        vis_char = true;
+    }
     size_t repl_len = strlen(repl);
     int total_subs = 0;
     int total_lines = 0;
@@ -2580,6 +2590,14 @@ static void execute_substitute(const char *cmd, bool all_lines) {
 
     for (size_t r = r_start; r <= r_end; r++) {
         Line *l = &b->lines[r];
+        size_t col_min = 0;
+        size_t col_max = l->len;
+        if (vis_char) {
+            if (r == r_start) col_min = vis_sc;
+            if (r == r_end) {
+                col_max = (vis_ec < l->len) ? utf8_next(l->data, l->len, vis_ec) : l->len;
+            }
+        }
         size_t off = 0;
         int line_subs = 0;
         ABuf nb = {0};
@@ -2587,6 +2605,15 @@ static void execute_substitute(const char *cmd, bool all_lines) {
         while (off <= l->len) {
             size_t ms, me;
             if (!find_in_line(l->data, off, pat, icase, &ms, &me)) break;
+            if (vis_char) {
+                if (me > col_max) break;
+                if (ms < col_min) {
+                    size_t next_off = (me > ms) ? me : (ms + 1);
+                    if (next_off > off) ab_append(&nb, l->data + off, next_off - off);
+                    off = next_off;
+                    continue;
+                }
+            }
             if (!has_sub_pos) {
                 has_sub_pos = true;
                 sub_row = r;
@@ -3119,16 +3146,22 @@ static void execute_command(const char *raw) {
         return;
     }
 
+    if (raw[0] == '/') {
+        buffer_push_undo(E.cur_win->buf, E.cur_win->row, E.cur_win->col);
+        execute_substitute(raw, true, true);
+        lsp_did_change(E.cur_win->buf);
+        return;
+    }
     if (strncmp(raw, "%s", 2) == 0 && raw[2] != '\0' && !isalnum((unsigned char)raw[2])) {
         buffer_push_undo(E.cur_win->buf, E.cur_win->row, E.cur_win->col);
-        execute_substitute(raw + 2, true);
+        execute_substitute(raw + 2, true, false);
         lsp_did_change(E.cur_win->buf);
         return;
     }
     if (raw[0] == 's' && raw[1] != '\0' && !isalnum((unsigned char)raw[1]) &&
         strncmp(raw, "sp", 2) != 0) {
         buffer_push_undo(E.cur_win->buf, E.cur_win->row, E.cur_win->col);
-        execute_substitute(raw + 1, false);
+        execute_substitute(raw + 1, false, false);
         lsp_did_change(E.cur_win->buf);
         return;
     }
@@ -3461,6 +3494,12 @@ static void get_active_highlight_pattern(char *out, size_t cap, bool *is_regex) 
     if (E.mode == MODE_COMMAND) {
         const char *p = E.cmd_buf;
         while (*p == ' ') p++;
+        if (p[0] == '/') {
+            const char *s = p + 1;
+            parse_sub_segment(&s, '/', out, cap);
+            *is_regex = true;
+            return;
+        }
         if (strncmp(p, "%s", 2) == 0 && p[2] != '\0' && !isalnum((unsigned char)p[2])) {
             char delim = p[2];
             const char *s = p + 3;
