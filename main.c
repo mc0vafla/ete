@@ -3856,6 +3856,10 @@ static void render_window(ABuf *ab, WinNode *node) {
             }
         }
 
+        bool is_cur_line = (w == E.cur_win && filerow == w->row);
+        const char *line_bg = is_cur_line ? "\x1b[48;5;237m" : "";
+        size_t line_bg_len = is_cur_line ? 11 : 0;
+
         size_t sub_row = 0;
         int printed_cols = 0;
         size_t vcol = 0;
@@ -3871,6 +3875,7 @@ static void render_window(ABuf *ab, WinNode *node) {
 
         if (skip_sub == 0) {
             ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
+            if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
             int dsev = (E.lsp_active && w == E.cur_win) ? diag_severity_for_line(filerow) : 0;
             char gm = (b->git_marks && filerow < b->git_marks_cap) ? b->git_marks[filerow] : 0;
             if (dsev == 1) ab_str(ab, "\x1b[31;1mE\x1b[0m");
@@ -3879,8 +3884,10 @@ static void render_window(ABuf *ab, WinNode *node) {
             else if (gm == '~') ab_str(ab, "\x1b[38;5;75;1m~\x1b[0m");
             else if (gm == '-') ab_str(ab, "\x1b[38;5;203;1m-\x1b[0m");
             else ab_str(ab, " ");
-            const char *num_col = (filerow == w->row && w == E.cur_win) ? "\x1b[38;5;220;1m" : "\x1b[38;5;243m";
+            if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+            const char *num_col = is_cur_line ? "\x1b[38;5;220;1m" : "\x1b[38;5;243m";
             ab_printf(ab, "%s%*zu \x1b[0m", num_col, gw - 2, filerow + 1);
+            if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
             row_started = true;
         }
 
@@ -3902,6 +3909,7 @@ static void render_window(ABuf *ab, WinNode *node) {
                     if (printed_cols >= text_cols) {
                         if (sub_row >= skip_sub) {
                             if (in_sel) { ab_append(ab, "\x1b[0m", 4); in_sel = false; }
+                            else if (is_cur_line) ab_append(ab, "\x1b[0m", 4);
                             y++;
                             if (y >= text_rows) break;
                         }
@@ -3912,14 +3920,22 @@ static void render_window(ABuf *ab, WinNode *node) {
                     if (sub_row >= skip_sub) {
                         if (!row_started) {
                             ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
+                            if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                             for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
                             row_started = true;
                         }
                         if (sel && !in_sel) { ab_append(ab, "\x1b[48;5;24;38;5;255m", 19); in_sel = true; }
-                        else if (!sel && in_sel) { ab_append(ab, "\x1b[0m", 4); in_sel = false; }
+                        else if (!sel && in_sel) {
+                            ab_append(ab, "\x1b[0m", 4);
+                            if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                            in_sel = false;
+                        }
                         if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
                         ab_append(ab, " ", 1);
-                        if (!sel && hl) ab_append(ab, "\x1b[0m", 4);
+                        if (!sel && hl) {
+                            ab_append(ab, "\x1b[0m", 4);
+                            if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                        }
                     }
                     printed_cols++;
                     vcol++;
@@ -3928,6 +3944,7 @@ static void render_window(ABuf *ab, WinNode *node) {
                 if (printed_cols >= text_cols) {
                     if (sub_row >= skip_sub) {
                         if (in_sel) { ab_append(ab, "\x1b[0m", 4); in_sel = false; }
+                        else if (is_cur_line) ab_append(ab, "\x1b[0m", 4);
                         y++;
                         if (y >= text_rows) break;
                     }
@@ -3938,11 +3955,16 @@ static void render_window(ABuf *ab, WinNode *node) {
                 if (sub_row >= skip_sub) {
                     if (!row_started) {
                         ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
+                        if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                         for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
                         row_started = true;
                     }
                     if (sel && !in_sel) { ab_append(ab, "\x1b[48;5;24;38;5;255m", 19); in_sel = true; }
-                    else if (!sel && in_sel) { ab_append(ab, "\x1b[0m", 4); in_sel = false; }
+                    else if (!sel && in_sel) {
+                        ab_append(ab, "\x1b[0m", 4);
+                        if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                        in_sel = false;
+                    }
                     if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
                     else if (!sel && cur_col) ab_append(ab, cur_col, strlen(cur_col));
                     if (next_i - i == 1 && (((unsigned char)l->data[i] < 0x20) || (unsigned char)l->data[i] == 0x7f)) {
@@ -3950,7 +3972,10 @@ static void render_window(ABuf *ab, WinNode *node) {
                     } else {
                         ab_append(ab, l->data + i, next_i - i);
                     }
-                    if (!sel && (hl || cur_col)) ab_append(ab, "\x1b[0m", 4);
+                    if (!sel && (hl || cur_col)) {
+                        ab_append(ab, "\x1b[0m", 4);
+                        if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                    }
                 }
                 printed_cols++;
                 vcol++;
@@ -3961,19 +3986,25 @@ static void render_window(ABuf *ab, WinNode *node) {
         if (y < text_rows) {
             if (!row_started) {
                 ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
+                if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                 for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
             }
             if (w == E.cur_win && E.mode == MODE_VISUAL_LINE && is_cell_selected(w, filerow, 0) && printed_cols == 0) {
                 ab_append(ab, "\x1b[48;5;24;38;5;255m \x1b[0m", 24);
+                if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                 printed_cols = 1;
                 in_sel = false;
             }
-            if (in_sel) ab_append(ab, "\x1b[0m", 4);
+            if (in_sel) {
+                ab_append(ab, "\x1b[0m", 4);
+                if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+            }
             for (int k = printed_cols; k < text_cols; k++) {
                 ab_append(ab, " ", 1);
             }
+            if (is_cur_line) ab_append(ab, "\x1b[0m", 4);
             y++;
-        } else if (in_sel) {
+        } else if (in_sel || is_cur_line) {
             ab_append(ab, "\x1b[0m", 4);
         }
 
