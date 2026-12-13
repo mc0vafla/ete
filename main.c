@@ -292,7 +292,28 @@ typedef struct {
     size_t help_match_line;
     bool help_has_match;
     int space_seq;
+    bool fm_open;
+    char fm_dir[PATH_MAX];
+    struct FMEntry *fm_items;
+    size_t fm_count;
+    size_t fm_sel;
+    size_t fm_off;
+    bool fm_cmd_active;
+    char fm_cmd[512];
+    size_t fm_cmd_len;
+    char fm_msg[256];
+    bool fm_msg_err;
+    bool fm_search_active;
+    char fm_query[128];
+    size_t fm_qlen;
+    bool fm_show_hidden;
 } Editor;
+
+typedef struct FMEntry {
+    char name[256];
+    bool is_dir;
+    off_t size;
+} FMEntry;
 
 typedef struct TreeEntry {
     char name[256];
@@ -5557,6 +5578,16 @@ static const char *const help_lines[] = {
     "  Space i / u             Vertical / horizontal split",
     "  Space x                 Close current split pane",
     "  Space c h               Open this keybindings window (/, n, N search)",
+    "  m                       Open file manager",
+    "",
+    "=== FILE MANAGER (m) ===",
+    "  j / k / g / G           Move down / up / top / bottom",
+    "  Enter / l, h / BS       Open file or enter dir / parent dir",
+    "  / , n / N               Search files / next / prev match",
+    "  : or ;                  Run command (rm, cp, mv, mkdir, touch, cd, open, pwd)",
+    "  d / r / c / a / + / x   Quick rm / mv / cp / touch / mkdir / chmod +x",
+    "  L / . / R               Quick ln -s / toggle dotfiles / refresh",
+    "  q / Esc / m             Close file manager",
     "",
     "=== EDITING (NORMAL) ===",
     "  i / a / I / A           Enter Insert mode",
@@ -5653,6 +5684,504 @@ static void help_find_match(size_t start_line, int dir) {
         }
     }
     E.help_has_match = false;
+}
+
+static int fm_cmp_entry(const void *a, const void *b) {
+    const FMEntry *ea = (const FMEntry *)a;
+    const FMEntry *eb = (const FMEntry *)b;
+    if (strcmp(ea->name, "..") == 0) return -1;
+    if (strcmp(eb->name, "..") == 0) return 1;
+    if (ea->is_dir != eb->is_dir) return ea->is_dir ? -1 : 1;
+    int c = strcasecmp(ea->name, eb->name);
+    return c != 0 ? c : strcmp(ea->name, eb->name);
+}
+
+static void fm_rebuild(void) {
+    free(E.fm_items);
+    E.fm_items = NULL;
+    E.fm_count = 0;
+    DIR *d = opendir(E.fm_dir);
+    if (!d) return;
+    size_t cap = 64;
+    FMEntry *items = malloc(cap * sizeof(FMEntry));
+    if (!items) { closedir(d); return; }
+    size_t cnt = 0;
+
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (!E.fm_show_hidden && de->d_name[0] == '.') continue;
+        if (cnt >= cap) {
+            cap *= 2;
+            FMEntry *ni = realloc(items, cap * sizeof(FMEntry));
+            if (!ni) break;
+            items = ni;
+        }
+        char full[PATH_MAX + 300];
+        if (strcmp(E.fm_dir, "/") == 0) snprintf(full, sizeof(full), "/%s", de->d_name);
+        else snprintf(full, sizeof(full), "%s/%s", E.fm_dir, de->d_name);
+        struct stat st;
+        bool isdir = false;
+        off_t sz = 0;
+        if (stat(full, &st) == 0) {
+            isdir = S_ISDIR(st.st_mode);
+            sz = st.st_size;
+        }
+        memset(&items[cnt], 0, sizeof(FMEntry));
+        snprintf(items[cnt].name, sizeof(items[cnt].name), "%s", de->d_name);
+        items[cnt].is_dir = isdir;
+        items[cnt].size = sz;
+        cnt++;
+    }
+    closedir(d);
+    if (cnt > 1) qsort(items, cnt, sizeof(FMEntry), fm_cmp_entry);
+    E.fm_items = items;
+    E.fm_count = cnt;
+    if (E.fm_sel >= E.fm_count) E.fm_sel = E.fm_count > 0 ? E.fm_count - 1 : 0;
+    if (E.fm_off > E.fm_sel) E.fm_off = E.fm_sel;
+}
+
+static void fm_open_panel(void) {
+    char dir[PATH_MAX];
+    resolve_path_from_cur_file("", dir, sizeof(dir));
+    char rp[PATH_MAX];
+    if (realpath(dir, rp)) snprintf(E.fm_dir, sizeof(E.fm_dir), "%s", rp);
+    else snprintf(E.fm_dir, sizeof(E.fm_dir), "%s", dir);
+    E.fm_sel = 0;
+    E.fm_off = 0;
+    E.fm_cmd_active = false;
+    E.fm_cmd_len = 0;
+    E.fm_cmd[0] = '\0';
+    E.fm_search_active = false;
+    E.fm_qlen = 0;
+    E.fm_query[0] = '\0';
+    E.fm_msg[0] = '\0';
+    E.fm_msg_err = false;
+    fm_rebuild();
+    E.fm_open = true;
+}
+
+static void fm_close(void) {
+    E.fm_open = false;
+    E.fm_cmd_active = false;
+    E.fm_search_active = false;
+    free(E.fm_items);
+    E.fm_items = NULL;
+    E.fm_count = 0;
+}
+
+static void fm_enter_dir(const char *sub) {
+    char prev_name[256];
+    prev_name[0] = '\0';
+    if (strcmp(sub, "..") == 0) {
+        const char *sl = strrchr(E.fm_dir, '/');
+        if (sl && sl[1]) snprintf(prev_name, sizeof(prev_name), "%.255s", sl + 1);
+    }
+    char cand[PATH_MAX + 300];
+    if (sub[0] == '/') snprintf(cand, sizeof(cand), "%s", sub);
+    else if (strcmp(E.fm_dir, "/") == 0) snprintf(cand, sizeof(cand), "/%s", sub);
+    else snprintf(cand, sizeof(cand), "%s/%s", E.fm_dir, sub);
+    char rp[PATH_MAX];
+    if (realpath(cand, rp)) snprintf(E.fm_dir, sizeof(E.fm_dir), "%s", rp);
+    else snprintf(E.fm_dir, sizeof(E.fm_dir), "%.4095s", cand);
+    E.fm_sel = 0;
+    E.fm_off = 0;
+    fm_rebuild();
+    if (prev_name[0]) {
+        for (size_t i = 0; i < E.fm_count; i++) {
+            if (E.fm_items[i].is_dir && strcmp(E.fm_items[i].name, prev_name) == 0) {
+                E.fm_sel = i;
+                break;
+            }
+        }
+    }
+}
+
+static void fm_find_match(size_t start_idx, int dir) {
+    if (!E.fm_query[0] || E.fm_count == 0) return;
+    bool icase = pat_is_icase(E.fm_query);
+    for (size_t step = 0; step < E.fm_count; step++) {
+        size_t idx = (dir >= 0)
+            ? (start_idx + step) % E.fm_count
+            : (start_idx + E.fm_count - (step % E.fm_count)) % E.fm_count;
+        size_t ms = 0, me = 0;
+        if (find_in_line(E.fm_items[idx].name, 0, E.fm_query, icase, &ms, &me)) {
+            E.fm_sel = idx;
+            E.fm_msg[0] = '\0';
+            return;
+        }
+    }
+    snprintf(E.fm_msg, sizeof(E.fm_msg), "Pattern not found: %.220s", E.fm_query);
+    E.fm_msg_err = true;
+}
+
+static void fm_exec_cmd(const char *raw_cmd) {
+    if (!raw_cmd) return;
+    while (*raw_cmd == ' ') raw_cmd++;
+    if (!raw_cmd[0]) return;
+
+    if (strcmp(raw_cmd, "q") == 0 || strcmp(raw_cmd, "quit") == 0) {
+        fm_close();
+        return;
+    }
+    if (strcmp(raw_cmd, "pwd") == 0) {
+        snprintf(E.fm_msg, sizeof(E.fm_msg), "%.250s", E.fm_dir);
+        E.fm_msg_err = false;
+        return;
+    }
+    if (strcmp(raw_cmd, "cd") == 0 || strncmp(raw_cmd, "cd ", 3) == 0) {
+        const char *arg = (raw_cmd[2] == ' ') ? raw_cmd + 3 : "";
+        while (*arg == ' ') arg++;
+        char target[PATH_MAX + 512];
+        if (!arg[0] || strcmp(arg, "~") == 0) {
+            const char *home = getenv("HOME");
+            snprintf(target, sizeof(target), "%s", (home && home[0]) ? home : "/");
+        } else if (arg[0] == '~' && arg[1] == '/') {
+            const char *home = getenv("HOME");
+            snprintf(target, sizeof(target), "%s%s", (home && home[0]) ? home : "", arg + 1);
+        } else if (arg[0] == '/') {
+            snprintf(target, sizeof(target), "%s", arg);
+        } else {
+            if (strcmp(E.fm_dir, "/") == 0) snprintf(target, sizeof(target), "/%s", arg);
+            else snprintf(target, sizeof(target), "%s/%s", E.fm_dir, arg);
+        }
+        struct stat st;
+        if (stat(target, &st) == 0 && S_ISDIR(st.st_mode)) {
+            fm_enter_dir(target);
+            snprintf(E.fm_msg, sizeof(E.fm_msg), "%.250s", E.fm_dir);
+            E.fm_msg_err = false;
+        } else {
+            snprintf(E.fm_msg, sizeof(E.fm_msg), "No such directory: %.220s", arg);
+            E.fm_msg_err = true;
+        }
+        return;
+    }
+    if (strncmp(raw_cmd, "open ", 5) == 0 || strncmp(raw_cmd, "e ", 2) == 0) {
+        const char *arg = (raw_cmd[0] == 'o') ? raw_cmd + 5 : raw_cmd + 2;
+        while (*arg == ' ') arg++;
+        if (arg[0]) {
+            char full[PATH_MAX + 300];
+            if (arg[0] == '/') snprintf(full, sizeof(full), "%s", arg);
+            else if (strcmp(E.fm_dir, "/") == 0) snprintf(full, sizeof(full), "/%s", arg);
+            else snprintf(full, sizeof(full), "%s/%s", E.fm_dir, arg);
+            fm_close();
+            open_file_in_current_win(full);
+            return;
+        }
+    }
+
+    char expanded[1024];
+    size_t ei = 0;
+    const char *sel_name = (E.fm_count > 0 && E.fm_sel < E.fm_count) ? E.fm_items[E.fm_sel].name : "";
+    for (size_t i = 0; raw_cmd[i] && ei + 4 < sizeof(expanded); i++) {
+        if (raw_cmd[i] == '%' && (i == 0 || raw_cmd[i - 1] == ' ') &&
+            (raw_cmd[i + 1] == '\0' || raw_cmd[i + 1] == ' ')) {
+            expanded[ei++] = '\'';
+            for (size_t k = 0; sel_name[k] && ei + 6 < sizeof(expanded); k++) {
+                if (sel_name[k] == '\'') {
+                    memcpy(expanded + ei, "'\\''", 4);
+                    ei += 4;
+                } else {
+                    expanded[ei++] = sel_name[k];
+                }
+            }
+            expanded[ei++] = '\'';
+        } else {
+            expanded[ei++] = raw_cmd[i];
+        }
+    }
+    expanded[ei] = '\0';
+
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        snprintf(E.fm_msg, sizeof(E.fm_msg), "pipe failed");
+        E.fm_msg_err = true;
+        return;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        snprintf(E.fm_msg, sizeof(E.fm_msg), "fork failed");
+        E.fm_msg_err = true;
+        return;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        if (chdir(E.fm_dir) != 0) _exit(127);
+        execl("/bin/sh", "sh", "-c", expanded, NULL);
+        _exit(127);
+    }
+    close(pfd[1]);
+    char out[256];
+    size_t olen = 0;
+    ssize_t n;
+    while (olen + 1 < sizeof(out) && (n = read(pfd[0], out + olen, sizeof(out) - 1 - olen)) > 0) {
+        olen += (size_t)n;
+    }
+    out[olen] = '\0';
+    close(pfd[0]);
+    for (size_t i = 0; i < olen; i++) {
+        if (out[i] == '\n' || out[i] == '\r') out[i] = ' ';
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    fm_rebuild();
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        snprintf(E.fm_msg, sizeof(E.fm_msg), "OK: %.240s", raw_cmd);
+        E.fm_msg_err = false;
+    } else {
+        snprintf(E.fm_msg, sizeof(E.fm_msg), "%s", out[0] ? out : "Command failed");
+        E.fm_msg_err = true;
+    }
+}
+
+static void fm_format_size(off_t sz, char *out, size_t cap) {
+    if (sz < 1024) snprintf(out, cap, "%ldB", (long)sz);
+    else if (sz < 1024 * 1024) snprintf(out, cap, "%.1fK", (double)sz / 1024.0);
+    else if (sz < 1024L * 1024L * 1024L) snprintf(out, cap, "%.1fM", (double)sz / (1024.0 * 1024.0));
+    else snprintf(out, cap, "%.1fG", (double)sz / (1024.0 * 1024.0 * 1024.0));
+}
+
+static void render_fm_panel(ABuf *ab) {
+    if (!E.fm_open) return;
+    int box_w = (E.screen_cols * 4) / 5;
+    if (box_w < 56) box_w = 56;
+    if (box_w > E.screen_cols - 2) box_w = E.screen_cols - 2;
+    if (box_w < 24) return;
+    int box_h = (E.screen_rows * 3) / 4;
+    if (box_h < 12) box_h = 12;
+    if (box_h > E.screen_rows - 2) box_h = E.screen_rows - 2;
+    if (box_h < 6) return;
+
+    int top = (E.screen_rows - box_h) / 2;
+    int left = (E.screen_cols - box_w) / 2;
+    int inner_w = box_w - 2;
+    int list_h = box_h - 3;
+    if (list_h < 1) list_h = 1;
+
+    if (E.fm_sel < E.fm_off) E.fm_off = E.fm_sel;
+    if (E.fm_sel >= E.fm_off + (size_t)list_h) E.fm_off = E.fm_sel - (size_t)list_h + 1;
+
+    char title[PATH_MAX + 16];
+    snprintf(title, sizeof(title), " %s ", E.fm_dir);
+    int tlen = (int)strlen(title);
+    if (tlen > inner_w) tlen = inner_w;
+    ab_printf(ab, "\x1b[%d;%dH\x1b[48;5;235;38;5;212;1m\xe2\x95\xad", top + 1, left + 1);
+    ab_append(ab, title, (size_t)tlen);
+    for (int i = tlen; i < inner_w; i++) ab_str(ab, "\xe2\x94\x80");
+    ab_str(ab, "\xe2\x95\xae\x1b[0m");
+
+    bool has_q = (E.fm_query[0] != '\0');
+    bool q_icase = pat_is_icase(E.fm_query);
+
+    for (int r = 0; r < list_h; r++) {
+        ab_printf(ab, "\x1b[%d;%dH\x1b[48;5;235;38;5;212;1m\xe2\x94\x82\x1b[0m", top + 2 + r, left + 1);
+        size_t idx = E.fm_off + (size_t)r;
+        if (idx < E.fm_count) {
+            FMEntry *e = &E.fm_items[idx];
+            bool sel = (idx == E.fm_sel);
+            const char *bg = sel ? "\x1b[48;5;238m" : "\x1b[48;5;235m";
+            const char *fg = e->is_dir ? "\x1b[38;5;212;1m" : (sel ? "\x1b[38;5;255;1m" : "\x1b[38;5;252m");
+            char szbuf[24];
+            if (e->is_dir) snprintf(szbuf, sizeof(szbuf), "<DIR>");
+            else fm_format_size(e->size, szbuf, sizeof(szbuf));
+            int szlen = (int)strlen(szbuf);
+            char namebuf[300];
+            snprintf(namebuf, sizeof(namebuf), " %s%s%s", e->is_dir ? "[D] " : "    ", e->name, (e->is_dir && strcmp(e->name, "..") != 0) ? "/" : "");
+            int max_n = inner_w - szlen - 2;
+            if (max_n < 4) max_n = 4;
+            int nlen = (int)strlen(namebuf);
+            if (nlen > max_n) nlen = max_n;
+
+            size_t ms = 0, me = 0;
+            bool has_m = (has_q && find_in_line(e->name, 0, E.fm_query, q_icase, &ms, &me));
+            size_t name_off = 5;
+            ab_str(ab, bg);
+            ab_str(ab, fg);
+            if (has_m) {
+                for (int k = 0; k < nlen; k++) {
+                    bool in_m = ((size_t)k >= name_off + ms && (size_t)k < name_off + me);
+                    if (in_m) ab_str(ab, "\x1b[48;5;220;38;5;232;1m");
+                    ab_append(ab, &namebuf[k], 1);
+                    if (in_m) {
+                        ab_str(ab, "\x1b[0m");
+                        ab_str(ab, bg);
+                        ab_str(ab, fg);
+                    }
+                }
+            } else {
+                ab_append(ab, namebuf, (size_t)nlen);
+            }
+            int pad = inner_w - nlen - szlen - 1;
+            for (int k = 0; k < pad; k++) ab_append(ab, " ", 1);
+            ab_str(ab, "\x1b[38;5;244m");
+            ab_append(ab, szbuf, (size_t)szlen);
+            ab_append(ab, " ", 1);
+            ab_str(ab, "\x1b[0m");
+        } else {
+            ab_str(ab, "\x1b[48;5;235m");
+            for (int k = 0; k < inner_w; k++) ab_append(ab, " ", 1);
+            ab_str(ab, "\x1b[0m");
+        }
+        ab_str(ab, "\x1b[48;5;235;38;5;212;1m\xe2\x94\x82\x1b[0m");
+    }
+
+    int foot_y = top + 2 + list_h;
+    ab_printf(ab, "\x1b[%d;%dH\x1b[48;5;235;38;5;212;1m\xe2\x94\x82\x1b[0m", foot_y, left + 1);
+    char foot[540];
+    foot[0] = '\0';
+    if (E.fm_cmd_active) {
+        snprintf(foot, sizeof(foot), ":%s", E.fm_cmd);
+        ab_str(ab, "\x1b[48;5;236;38;5;212;1m");
+    } else if (E.fm_search_active) {
+        snprintf(foot, sizeof(foot), "/%s", E.fm_query);
+        ab_str(ab, "\x1b[48;5;236;38;5;220;1m");
+    } else if (E.fm_msg[0]) {
+        snprintf(foot, sizeof(foot), " %s", E.fm_msg);
+        ab_str(ab, E.fm_msg_err ? "\x1b[48;5;236;38;5;203;1m" : "\x1b[48;5;236;38;5;114m");
+    } else {
+        ab_str(ab, "\x1b[48;5;235m");
+    }
+    int flen = (int)strlen(foot);
+    if (flen > inner_w) flen = inner_w;
+    if (flen > 0) ab_append(ab, foot, (size_t)flen);
+    for (int k = flen; k < inner_w; k++) ab_append(ab, " ", 1);
+    ab_str(ab, "\x1b[0m\x1b[48;5;235;38;5;212;1m\xe2\x94\x82\x1b[0m");
+
+    ab_printf(ab, "\x1b[%d;%dH\x1b[48;5;235;38;5;212;1m\xe2\x95\xb0", foot_y + 1, left + 1);
+    for (int i = 0; i < inner_w; i++) ab_str(ab, "\xe2\x94\x80");
+    ab_str(ab, "\xe2\x95\xaf\x1b[0m");
+}
+
+static void fm_prefill_cmd(const char *prefix, bool append_sel) {
+    E.fm_cmd_active = true;
+    E.fm_msg[0] = '\0';
+    if (append_sel && E.fm_count > 0 && E.fm_sel < E.fm_count && strcmp(E.fm_items[E.fm_sel].name, "..") != 0) {
+        const char *name = E.fm_items[E.fm_sel].name;
+        snprintf(E.fm_cmd, sizeof(E.fm_cmd), "%s'%s'%s", prefix, name,
+                 (strcmp(prefix, "rm -rf ") == 0 || strcmp(prefix, "chmod +x ") == 0) ? "" : " ");
+    } else {
+        snprintf(E.fm_cmd, sizeof(E.fm_cmd), "%s", prefix);
+    }
+    E.fm_cmd_len = strlen(E.fm_cmd);
+}
+
+static void fm_process_key(int key) {
+    if (E.fm_cmd_active) {
+        if (key == KEY_ESC) {
+            E.fm_cmd_active = false;
+            E.fm_cmd_len = 0;
+            E.fm_cmd[0] = '\0';
+        } else if (key == KEY_ENTER) {
+            char copy[512];
+            snprintf(copy, sizeof(copy), "%s", E.fm_cmd);
+            E.fm_cmd_active = false;
+            E.fm_cmd_len = 0;
+            E.fm_cmd[0] = '\0';
+            if (copy[0]) fm_exec_cmd(copy);
+        } else if (key == KEY_BACKSPACE || key == KEY_CTRL_H) {
+            if (E.fm_cmd_len > 0) {
+                E.fm_cmd_len = utf8_prev(E.fm_cmd, E.fm_cmd_len);
+                E.fm_cmd[E.fm_cmd_len] = '\0';
+            } else {
+                E.fm_cmd_active = false;
+            }
+        } else if (key >= 32 && key < 256 && key != 127) {
+            if (E.fm_cmd_len + 1 < sizeof(E.fm_cmd)) {
+                E.fm_cmd[E.fm_cmd_len++] = (char)key;
+                E.fm_cmd[E.fm_cmd_len] = '\0';
+            }
+        }
+        return;
+    }
+
+    if (E.fm_search_active) {
+        if (key == KEY_ESC) {
+            E.fm_search_active = false;
+        } else if (key == KEY_ENTER) {
+            E.fm_search_active = false;
+            fm_find_match(E.fm_sel, 1);
+        } else if (key == KEY_BACKSPACE || key == KEY_CTRL_H) {
+            if (E.fm_qlen > 0) {
+                E.fm_qlen = utf8_prev(E.fm_query, E.fm_qlen);
+                E.fm_query[E.fm_qlen] = '\0';
+                if (E.fm_qlen > 0) fm_find_match(0, 1);
+            } else {
+                E.fm_search_active = false;
+            }
+        } else if (key >= 32 && key < 256 && key != 127) {
+            if (E.fm_qlen + 1 < sizeof(E.fm_query)) {
+                E.fm_query[E.fm_qlen++] = (char)key;
+                E.fm_query[E.fm_qlen] = '\0';
+                fm_find_match(E.fm_sel, 1);
+            }
+        }
+        return;
+    }
+
+    if (key == KEY_ESC || key == 'q' || key == 'm') {
+        fm_close();
+    } else if (key == 'j' || key == KEY_ARROW_DOWN) {
+        if (E.fm_sel + 1 < E.fm_count) E.fm_sel++;
+    } else if (key == 'k' || key == KEY_ARROW_UP) {
+        if (E.fm_sel > 0) E.fm_sel--;
+    } else if (key == 'g' || key == KEY_HOME) {
+        E.fm_sel = 0;
+    } else if (key == 'G' || key == KEY_END) {
+        if (E.fm_count > 0) E.fm_sel = E.fm_count - 1;
+    } else if (key == 'h' || key == KEY_ARROW_LEFT || key == KEY_BACKSPACE || key == KEY_CTRL_H) {
+        fm_enter_dir("..");
+    } else if (key == KEY_ENTER || key == 'l' || key == KEY_ARROW_RIGHT) {
+        if (E.fm_count > 0 && E.fm_sel < E.fm_count) {
+            FMEntry *e = &E.fm_items[E.fm_sel];
+            if (e->is_dir) {
+                fm_enter_dir(e->name);
+            } else {
+                char full[PATH_MAX + 300];
+                if (strcmp(E.fm_dir, "/") == 0) snprintf(full, sizeof(full), "/%s", e->name);
+                else snprintf(full, sizeof(full), "%s/%s", E.fm_dir, e->name);
+                fm_close();
+                open_file_in_current_win(full);
+            }
+        }
+    } else if (key == '/') {
+        E.fm_search_active = true;
+        E.fm_qlen = 0;
+        E.fm_query[0] = '\0';
+        E.fm_msg[0] = '\0';
+    } else if (key == 'n') {
+        if (E.fm_count > 0 && E.fm_query[0]) fm_find_match((E.fm_sel + 1) % E.fm_count, 1);
+    } else if (key == 'N') {
+        if (E.fm_count > 0 && E.fm_query[0]) fm_find_match((E.fm_sel + E.fm_count - 1) % E.fm_count, -1);
+    } else if (key == ':' || key == ';') {
+        E.fm_cmd_active = true;
+        E.fm_cmd_len = 0;
+        E.fm_cmd[0] = '\0';
+        E.fm_msg[0] = '\0';
+    } else if (key == 'd') {
+        fm_prefill_cmd("rm -rf ", true);
+    } else if (key == 'r') {
+        fm_prefill_cmd("mv ", true);
+    } else if (key == 'c') {
+        fm_prefill_cmd("cp -r ", true);
+    } else if (key == 'a') {
+        fm_prefill_cmd("touch ", false);
+    } else if (key == '+' || key == 'M') {
+        fm_prefill_cmd("mkdir -p ", false);
+    } else if (key == 'x') {
+        fm_prefill_cmd("chmod +x ", true);
+    } else if (key == 'L') {
+        fm_prefill_cmd("ln -s ", true);
+    } else if (key == 'R') {
+        fm_rebuild();
+    } else if (key == '.') {
+        E.fm_show_hidden = !E.fm_show_hidden;
+        fm_rebuild();
+    }
 }
 
 static void render_help_panel(ABuf *ab) {
@@ -6370,6 +6899,7 @@ static void editor_refresh_screen(void) {
     render_cmd_out_panel(&ab);
     render_marks_panel(&ab);
     render_help_panel(&ab);
+    render_fm_panel(&ab);
 
     ab_printf(&ab, "\x1b[%d;1H\x1b[K", E.screen_rows);
     if (E.mode == MODE_COMMAND) {
@@ -6397,7 +6927,22 @@ static void editor_refresh_screen(void) {
         ab_printf(&ab, "-- %s --", ind);
     }
 
-    if (E.mode == MODE_COMMAND || E.mode == MODE_SEARCH) {
+    if (E.fm_open && (E.fm_cmd_active || E.fm_search_active)) {
+        int box_w = (E.screen_cols * 4) / 5;
+        if (box_w < 56) box_w = 56;
+        if (box_w > E.screen_cols - 2) box_w = E.screen_cols - 2;
+        int box_h = (E.screen_rows * 3) / 4;
+        if (box_h < 12) box_h = 12;
+        if (box_h > E.screen_rows - 2) box_h = E.screen_rows - 2;
+        int top = (E.screen_rows - box_h) / 2;
+        int left = (E.screen_cols - box_w) / 2;
+        int inner_w = box_w - 2;
+        int list_h = box_h - 3;
+        if (list_h < 1) list_h = 1;
+        int cx_off = 1 + (int)(E.fm_cmd_active ? E.fm_cmd_len : E.fm_qlen);
+        if (cx_off > inner_w - 1) cx_off = inner_w - 1;
+        ab_printf(&ab, "\x1b[6 q\x1b[%d;%dH", top + 2 + list_h, left + 2 + cx_off);
+    } else     if (E.mode == MODE_COMMAND || E.mode == MODE_SEARCH) {
         if (E.mode == MODE_COMMAND) render_comp_popup(&ab, E.screen_rows, (int)E.cmd_len + 2);
         ab_printf(&ab, "\x1b[6 q\x1b[%d;%zuH", E.screen_rows, E.cmd_len + 2);
     } else if (E.tree_open && E.tree_focused) {
@@ -8145,6 +8690,13 @@ static void process_normal_or_visual_key(int key) {
             open_man_in_term();
             break;
 
+        case 'm':
+            if (E.mode == MODE_NORMAL) {
+                clear_pending();
+                fm_open_panel();
+            }
+            break;
+
         case KEY_MOUSE:
             handle_mouse_event();
             break;
@@ -8205,6 +8757,11 @@ static void editor_process_keypress(void) {
         } else if (key == 'k' || key == KEY_ARROW_UP) {
             if (E.cmd_out_off > 0) E.cmd_out_off--;
         }
+        return;
+    }
+
+    if (E.fm_open) {
+        fm_process_key(key);
         return;
     }
 
