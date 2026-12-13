@@ -37,6 +37,7 @@ enum {
     KEY_CTRL_C = 3,
     KEY_CTRL_F = 6,
     KEY_CTRL_D = 4,
+    KEY_CTRL_E = 5,
     KEY_CTRL_H = 8,
     KEY_TAB = 9,
     KEY_CTRL_J = 10,
@@ -2414,6 +2415,36 @@ static void insert_delete_word_back(void) {
     line_delete_range(l, p, end - p);
     w->col = p;
     w->pref_col = p;
+    w->buf->dirty = true; w->buf->edit_seq++;
+}
+
+static void delete_word_forward(void) {
+    WinNode *w = E.cur_win;
+    Line *l = &w->buf->lines[w->row];
+    if (w->col >= l->len) {
+        if (w->row + 1 < w->buf->num_lines) {
+            Line *nl = &w->buf->lines[w->row + 1];
+            if (nl->len > 0) line_insert_bytes(l, l->len, nl->data, nl->len);
+            buffer_delete_line(w->buf, w->row + 1);
+            w->buf->dirty = true; w->buf->edit_seq++;
+        }
+        return;
+    }
+    size_t start = w->col;
+    size_t p = start;
+    while (p < l->len && isspace((unsigned char)l->data[p])) {
+        p = utf8_next(l->data, l->len, p);
+    }
+    if (p < l->len) {
+        bool wc = is_word_char((unsigned char)l->data[p]);
+        while (p < l->len) {
+            unsigned char ch = (unsigned char)l->data[p];
+            if (isspace(ch) || is_word_char(ch) != wc) break;
+            p = utf8_next(l->data, l->len, p);
+        }
+    }
+    line_delete_range(l, start, p - start);
+    w->pref_col = w->col;
     w->buf->dirty = true; w->buf->edit_seq++;
 }
 
@@ -5812,6 +5843,10 @@ static void process_insert_key(int key) {
         case KEY_CTRL_W:
             insert_delete_word_back();
             break;
+        case KEY_CTRL_E:
+            delete_word_forward();
+            comp_update();
+            break;
         case KEY_TAB:
             if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + 1) % E.comp_count;
             else insert_char_at_cursor('\t');
@@ -6713,6 +6748,12 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             insert_delete_word_back();
+            clamp_cursor(w, E.mode);
+            break;
+        case KEY_CTRL_E:
+            clear_pending();
+            buffer_push_undo(b, w->row, w->col);
+            delete_word_forward();
             clamp_cursor(w, E.mode);
             break;
 
