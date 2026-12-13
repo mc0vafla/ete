@@ -5791,18 +5791,10 @@ static void process_insert_key(int key) {
             if (E.comp_open && E.comp_count > 0) comp_accept();
             else insert_newline_at_cursor();
             break;
-        case KEY_BACKSPACE: {
-            Line *l = &w->buf->lines[w->row];
-            if (w->col > 0 && w->col < l->len) {
-                char close_ch = autopair_close_for(l->data[w->col - 1]);
-                if (close_ch && l->data[w->col] == close_ch) {
-                    line_delete_range(l, w->col, 1);
-                }
-            }
+        case KEY_BACKSPACE:
             insert_backspace();
             comp_update();
             break;
-        }
         case KEY_DEL: {
             Line *l = &w->buf->lines[w->row];
             if (w->col < l->len) {
