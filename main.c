@@ -8912,6 +8912,7 @@ static void decode_file_arg(const char *arg, char *out, size_t cap) {
 int main(int argc, char **argv) {
     memset(&E, 0, sizeof(E));
     E.mode = MODE_NORMAL;
+    E.fm_show_hidden = true;
     layout_load_cache();
 
     Buffer *b = buffer_create();
