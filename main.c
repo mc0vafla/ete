@@ -5566,7 +5566,7 @@ static const char *const help_lines[] = {
     "  w / W, e / E / Ctrl+L   Word forward / word end",
     "  b / B / Ctrl+H          Word backward",
     "  0 / Tab / Home          Line start",
-    "  ^                       First non-blank char",
+    "  ^ / q                   First non-blank char",
     "  $ / Ctrl+A / End        Line end",
     "  gg / G, [[ / ]]         Top / bottom of file",
     "  { / }                   Previous / next paragraph",
@@ -8224,6 +8224,7 @@ static void process_normal_or_visual_key(int key) {
             apply_op_motion(w, E.op_char, sr, sc, false, false, (w->col != sc));
             clear_pending();
             break;
+        case 'q':
         case '^': {
             Line *l = &b->lines[w->row];
             size_t c = 0;
