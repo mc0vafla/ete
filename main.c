@@ -4825,10 +4825,6 @@ static void comp_update_ex(size_t min_len) {
     E.comp_open = (cnt > 0);
 }
 
-static void comp_update(void) {
-    comp_update_ex(2);
-}
-
 static void comp_accept(void) {
     if (!E.comp_open || E.comp_count <= 0) return;
     WinNode *w = E.cur_win;
@@ -5970,7 +5966,7 @@ static void process_insert_key(int key) {
             break;
         case KEY_BACKSPACE:
             insert_backspace();
-            comp_update();
+            E.comp_open = false;
             break;
         case KEY_DEL: {
             Line *l = &w->buf->lines[w->row];
@@ -5991,7 +5987,7 @@ static void process_insert_key(int key) {
             break;
         case KEY_CTRL_E:
             delete_word_forward();
-            comp_update();
+            E.comp_open = false;
             break;
         case KEY_CTRL_Z:
             buffer_undo(w);
@@ -6049,8 +6045,7 @@ static void process_insert_key(int key) {
                         E.comp_open = false;
                     } else {
                         insert_char_at_cursor(key);
-                        if (isalnum(key) || key == '_') comp_update();
-                        else E.comp_open = false;
+                        E.comp_open = false;
                     }
                 }
             }
