@@ -63,7 +63,6 @@ enum {
     KEY_CTRL_ARROW_RIGHT,
     KEY_DEL,
     KEY_CTRL_SHIFT_O,
-    KEY_CTRL_SHIFT_V,
     KEY_ALT_H,
     KEY_ALT_L,
     KEY_HOME,
@@ -563,9 +562,6 @@ static int read_key(void) {
                             if ((m & 1) || cp == 79) return KEY_CTRL_SHIFT_O;
                             return KEY_CTRL_O;
                         }
-                        if ((cp == 86 || cp == 118) && (m & 4) && ((m & 1) || cp == 86)) {
-                            return KEY_CTRL_SHIFT_V;
-                        }
                         if ((cp == 104 || cp == 72) && (m & 2)) return KEY_ALT_H;
                         if ((cp == 108 || cp == 76) && (m & 2)) return KEY_ALT_L;
                         if (cp == 27) return KEY_ESC;
@@ -591,9 +587,6 @@ static int read_key(void) {
                         if ((cp == 79 || cp == 111) && (m & 4)) {
                             if ((m & 1) || cp == 79) return KEY_CTRL_SHIFT_O;
                             return KEY_CTRL_O;
-                        }
-                        if ((cp == 86 || cp == 118) && (m & 4) && ((m & 1) || cp == 86)) {
-                            return KEY_CTRL_SHIFT_V;
                         }
                         if ((m & 4) && !(m & 2) && cp >= 'a' && cp <= 'z') return CTRL_KEY(cp);
                     }
@@ -5422,7 +5415,7 @@ static void tree_process_key(int key) {
         handle_mouse_event();
         return;
     }
-    if (key == KEY_CTRL_SHIFT_V) {
+    if (key == KEY_CTRL_X) {
         sync_yank_from_clipboard();
         if (E.yank_buf && E.yank_buf[0] && E.term_fd >= 0) {
             ssize_t r = write(E.term_fd, E.yank_buf, strlen(E.yank_buf));
@@ -7199,7 +7192,7 @@ static void editor_process_keypress(void) {
         return;
     }
 
-    if (key == KEY_CTRL_SHIFT_V) {
+    if (key == KEY_CTRL_X) {
         paste_clipboard_any_mode();
         return;
     }
