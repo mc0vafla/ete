@@ -6939,6 +6939,18 @@ static void process_normal_or_visual_key(int key) {
                 }
                 line_delete_range(l, w->col, end_c - w->col);
                 b->dirty = true; b->edit_seq++;
+                lsp_did_change(b);
+                clamp_cursor(w, MODE_NORMAL);
+            } else if (l->len == 0 && b->num_lines > 1) {
+                buffer_push_undo(b, w->row, w->col);
+                for (int i = 0; i < eff_count && b->num_lines > 1 && w->row < b->num_lines && b->lines[w->row].len == 0; i++) {
+                    buffer_delete_line(b, w->row);
+                }
+                if (w->row >= b->num_lines) w->row = b->num_lines - 1;
+                w->col = 0;
+                w->pref_col = 0;
+                b->dirty = true; b->edit_seq++;
+                lsp_did_change(b);
                 clamp_cursor(w, MODE_NORMAL);
             }
             clear_pending();
