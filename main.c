@@ -2351,19 +2351,56 @@ static void insert_char_at_cursor(int c) {
     w->buf->dirty = true; w->buf->edit_seq++;
 }
 
+
+static size_t compute_base_indent(const Line *l, size_t upto, char *out, size_t cap);
+static size_t compute_auto_indent(const Buffer *b, const Line *l, size_t upto, char *out, size_t cap);
+
 static void insert_newline_at_cursor(void) {
     WinNode *w = E.cur_win;
     Buffer *b = w->buf;
     Line *l = &b->lines[w->row];
+    char base_ind[256];
+    char next_ind[256];
+    size_t base_len = compute_base_indent(l, w->col, base_ind, sizeof(base_ind));
+    size_t next_len = compute_auto_indent(b, l, w->col, next_ind, sizeof(next_ind));
+
+    size_t prev_end = w->col;
+    while (prev_end > 0 && isspace((unsigned char)l->data[prev_end - 1])) prev_end--;
+    char open_ch = (prev_end > 0) ? l->data[prev_end - 1] : 0;
+
     size_t tail_len = l->len - w->col;
-    char *tail = tail_len ? strdup(l->data + w->col) : strdup("");
+    const char *tail_raw = l->data + w->col;
+    size_t tail_skip = 0;
+    while (tail_skip < tail_len && (tail_raw[tail_skip] == ' ' || tail_raw[tail_skip] == '\t')) tail_skip++;
+    char close_ch = (tail_skip < tail_len) ? tail_raw[tail_skip] : 0;
+    bool split_pair = ((open_ch == '{' && close_ch == '}') ||
+                       (open_ch == '(' && close_ch == ')') ||
+                       (open_ch == '[' && close_ch == ']'));
+
+    char *tail = tail_len ? strdup(tail_raw) : strdup("");
     l->len = w->col;
     l->data[l->len] = '\0';
-    buffer_insert_line(b, w->row + 1, tail, tail_len);
+
+    if (split_pair) {
+        buffer_insert_line(b, w->row + 1, next_ind, next_len);
+        size_t tlen = strlen(tail);
+        ABuf tb = {0};
+        if (base_len > 0) ab_append(&tb, base_ind, base_len);
+        if (tlen > tail_skip) ab_append(&tb, tail + tail_skip, tlen - tail_skip);
+        buffer_insert_line(b, w->row + 2, tb.buf ? tb.buf : "", tb.len);
+        free(tb.buf);
+    } else {
+        ABuf nb = {0};
+        if (next_len > 0) ab_append(&nb, next_ind, next_len);
+        size_t tlen = strlen(tail);
+        if (tlen > 0) ab_append(&nb, tail, tlen);
+        buffer_insert_line(b, w->row + 1, nb.buf ? nb.buf : "", nb.len);
+        free(nb.buf);
+    }
     free(tail);
     w->row++;
-    w->col = 0;
-    w->pref_col = 0;
+    w->col = next_len;
+    w->pref_col = next_len;
     b->dirty = true; b->edit_seq++;
 }
 
@@ -3305,6 +3342,84 @@ static FileLang detect_buf_lang(const Buffer *b) {
     if (strcasecmp(dot, ".md") == 0) return LANG_MD;
     return LANG_GENERIC;
 }
+
+
+static bool line_starts_kw(const char *s, size_t len, const char *kw) {
+    size_t klen = strlen(kw);
+    if (len < klen || memcmp(s, kw, klen) != 0) return false;
+    return len == klen || isspace((unsigned char)s[klen]) || s[klen] == '(' || s[klen] == ';';
+}
+
+static bool line_ends_kw(const char *s, size_t len, const char *kw) {
+    size_t klen = strlen(kw);
+    if (len < klen || memcmp(s + len - klen, kw, klen) != 0) return false;
+    return len == klen || isspace((unsigned char)s[len - klen - 1]) || s[len - klen - 1] == ';';
+}
+
+static size_t compute_base_indent(const Line *l, size_t upto, char *out, size_t cap) {
+    size_t ind = 0;
+    while (ind < upto && ind < l->len && (l->data[ind] == ' ' || l->data[ind] == '\t')) ind++;
+    size_t n = (ind < cap - 1) ? ind : (cap - 1);
+    if (n > 0) memcpy(out, l->data, n);
+    out[n] = '\0';
+    return n;
+}
+
+static size_t compute_auto_indent(const Buffer *b, const Line *l, size_t upto, char *out, size_t cap) {
+    size_t base_len = compute_base_indent(l, upto, out, cap);
+    size_t ind = 0;
+    while (ind < upto && ind < l->len && (l->data[ind] == ' ' || l->data[ind] == '\t')) ind++;
+    size_t end = (upto <= l->len) ? upto : l->len;
+    while (end > ind && isspace((unsigned char)l->data[end - 1])) end--;
+    if (end <= ind) return base_len;
+
+    const char *trim = l->data + ind;
+    size_t tlen = end - ind;
+    char last_ch = trim[tlen - 1];
+    FileLang lang = detect_buf_lang(b);
+    bool inc = false;
+
+    if (last_ch == '{' || last_ch == '(' || last_ch == '[') {
+        inc = true;
+    } else if (lang == LANG_PY || lang == LANG_DATA) {
+        if (last_ch == ':') inc = true;
+    } else if (lang == LANG_FISH) {
+        if (line_starts_kw(trim, tlen, "function") || line_starts_kw(trim, tlen, "if") ||
+            line_starts_kw(trim, tlen, "else") || line_starts_kw(trim, tlen, "for") ||
+            line_starts_kw(trim, tlen, "while") || line_starts_kw(trim, tlen, "switch") ||
+            line_starts_kw(trim, tlen, "case") || line_starts_kw(trim, tlen, "begin")) {
+            if (!line_ends_kw(trim, tlen, "end")) inc = true;
+        }
+    } else if (lang == LANG_SH) {
+        if (line_ends_kw(trim, tlen, "then") || line_ends_kw(trim, tlen, "do") ||
+            line_ends_kw(trim, tlen, "else")) {
+            inc = true;
+        }
+    } else if (lang == LANG_LUA) {
+        if (line_ends_kw(trim, tlen, "then") || line_ends_kw(trim, tlen, "do") ||
+            line_ends_kw(trim, tlen, "else") || line_ends_kw(trim, tlen, "repeat") ||
+            line_starts_kw(trim, tlen, "function") ||
+            (tlen >= 14 && memcmp(trim, "local function", 14) == 0 &&
+             (tlen == 14 || isspace((unsigned char)trim[14])))) {
+            inc = true;
+        }
+    } else if (E.lsp_active && E.lsp_cmd[0]) {
+        if ((strstr(E.lsp_cmd, "py") || strstr(E.lsp_cmd, "ruff")) && last_ch == ':') inc = true;
+    }
+
+    if (inc) {
+        bool use_tab = (base_len > 0 && out[0] == '\t');
+        const char *unit = use_tab ? "\t" : "    ";
+        size_t ulen = use_tab ? 1 : TAB_WIDTH;
+        if (base_len + ulen < cap) {
+            memcpy(out + base_len, unit, ulen);
+            base_len += ulen;
+            out[base_len] = '\0';
+        }
+    }
+    return base_len;
+}
+
 
 static bool word_in_list(const char *s, size_t len, const char *const *list) {
     for (int i = 0; list[i]; i++) {
@@ -5901,6 +6016,28 @@ static void process_insert_key(int key) {
                     w->pref_col = w->col;
                     E.comp_open = false;
                 } else {
+                    if (ch == '}' && w->col > 0) {
+                        bool only_ws = true;
+                        for (size_t k = 0; k < w->col; k++) {
+                            if (l->data[k] != ' ' && l->data[k] != '\t') { only_ws = false; break; }
+                        }
+                        if (only_ws) {
+                            if (l->data[w->col - 1] == '\t') {
+                                line_delete_range(l, w->col - 1, 1);
+                                w->col--;
+                            } else if (w->col >= TAB_WIDTH) {
+                                bool four_sp = true;
+                                for (size_t k = w->col - TAB_WIDTH; k < w->col; k++) {
+                                    if (l->data[k] != ' ') { four_sp = false; break; }
+                                }
+                                if (four_sp) {
+                                    line_delete_range(l, w->col - TAB_WIDTH, TAB_WIDTH);
+                                    w->col -= TAB_WIDTH;
+                                }
+                            }
+                            w->pref_col = w->col;
+                        }
+                    }
                     char close_ch = autopair_close_for(ch);
                     if (close_ch) {
                         char pair[2] = {ch, close_ch};
@@ -6727,16 +6864,19 @@ static void process_normal_or_visual_key(int key) {
             w->pref_col = w->col;
             E.mode = MODE_INSERT;
             break;
-        case 'o':
+        case 'o': {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
-            buffer_insert_line(b, w->row + 1, "", 0);
+            char ind[256];
+            size_t ilen = compute_auto_indent(b, &b->lines[w->row], b->lines[w->row].len, ind, sizeof(ind));
+            buffer_insert_line(b, w->row + 1, ind, ilen);
             w->row++;
-            w->col = 0;
-            w->pref_col = 0;
+            w->col = ilen;
+            w->pref_col = ilen;
             b->dirty = true; b->edit_seq++;
             E.mode = MODE_INSERT;
             break;
+        }
         case KEY_CTRL_O:
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
@@ -6755,15 +6895,18 @@ static void process_normal_or_visual_key(int key) {
             w->pref_col = 0;
             b->dirty = true; b->edit_seq++;
             break;
-        case 'O':
+        case 'O': {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
-            buffer_insert_line(b, w->row, "", 0);
-            w->col = 0;
-            w->pref_col = 0;
+            char ind[256];
+            size_t ilen = compute_base_indent(&b->lines[w->row], b->lines[w->row].len, ind, sizeof(ind));
+            buffer_insert_line(b, w->row, ind, ilen);
+            w->col = ilen;
+            w->pref_col = ilen;
             b->dirty = true; b->edit_seq++;
             E.mode = MODE_INSERT;
             break;
+        }
 
         case 's': {
             buffer_push_undo(b, w->row, w->col);
