@@ -3857,7 +3857,7 @@ static void render_window(ABuf *ab, WinNode *node) {
         }
 
         bool is_cur_line = (w == E.cur_win && filerow == w->row);
-        const char *line_bg = is_cur_line ? "\x1b[48;5;237m" : "";
+        const char *line_bg = is_cur_line ? "\x1b[48;5;236m" : "";
         size_t line_bg_len = is_cur_line ? 11 : 0;
 
         size_t sub_row = 0;
