@@ -4052,7 +4052,7 @@ static void render_window(ABuf *ab, WinNode *node) {
     int pad = w->width - used - rlen;
     if (pad > 0) {
         for (int k = 0; k < pad; k++) ab_append(ab, " ", 1);
-        const char *rcol = active_ed ? "\x1b[48;5;239;38;5;222m" : "\x1b[48;5;235;38;5;245m";
+        const char *rcol = active_ed ? "\x1b[0;38;5;222m" : "\x1b[0;38;5;245m";
         ab_append(ab, rcol, strlen(rcol));
         ab_append(ab, right_st, (size_t)rlen);
     } else {
