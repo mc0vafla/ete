@@ -124,6 +124,12 @@ typedef struct {
     Mark *marks;
     size_t num_marks;
     size_t cap_marks;
+    bool has_last_vis;
+    EditorMode last_vis_mode;
+    size_t last_vis_anchor_row;
+    size_t last_vis_anchor_col;
+    size_t last_vis_cur_row;
+    size_t last_vis_cur_col;
 } Buffer;
 
 typedef enum {
@@ -204,6 +210,7 @@ typedef struct {
     int lsp_from_fd;
     pid_t lsp_pid;
     bool lsp_active;
+    char lsp_cmd[256];
     int lsp_next_id;
     int lsp_def_id;
     int lsp_hover_id;
@@ -2817,6 +2824,7 @@ static void lsp_start(const char *cmd) {
         set_status(true, "Usage: :lsp <server_cmd>");
         return;
     }
+    snprintf(E.lsp_cmd, sizeof(E.lsp_cmd), "%s", cmd);
     int to_srv[2], from_srv[2];
     if (pipe(to_srv) != 0 || pipe(from_srv) != 0) {
         set_status(true, "LSP pipe failed");
@@ -5900,9 +5908,217 @@ static void apply_op_motion(WinNode *w, int op, size_t sr, size_t sc,
     }
 }
 
+
+static void get_comment_syntax(const Buffer *b, const char **prefix, const char **suffix) {
+    *prefix = "// ";
+    *suffix = "";
+    FileLang lang = detect_buf_lang(b);
+    if (lang == LANG_C || lang == LANG_JS || lang == LANG_RS || lang == LANG_GO) {
+        *prefix = "// ";
+        *suffix = "";
+        return;
+    }
+    if (lang == LANG_PY || lang == LANG_SH || lang == LANG_FISH || lang == LANG_MAKE) {
+        *prefix = "# ";
+        *suffix = "";
+        return;
+    }
+    if (lang == LANG_LUA) {
+        *prefix = "-- ";
+        *suffix = "";
+        return;
+    }
+    if (lang == LANG_MD) {
+        *prefix = "<!-- ";
+        *suffix = " -->";
+        return;
+    }
+    if (b && b->filename && b->filename[0]) {
+        const char *dot = strrchr(b->filename, '.');
+        if (dot) {
+            if (strcasecmp(dot, ".json") == 0) {
+                *prefix = "// ";
+                *suffix = "";
+                return;
+            }
+            if (strcasecmp(dot, ".css") == 0) {
+                *prefix = "/* ";
+                *suffix = " */";
+                return;
+            }
+            if (strcasecmp(dot, ".html") == 0 || strcasecmp(dot, ".htm") == 0 ||
+                strcasecmp(dot, ".xml") == 0 || strcasecmp(dot, ".svg") == 0) {
+                *prefix = "<!-- ";
+                *suffix = " -->";
+                return;
+            }
+            if (strcasecmp(dot, ".sql") == 0 || strcasecmp(dot, ".hs") == 0 ||
+                strcasecmp(dot, ".elm") == 0 || strcasecmp(dot, ".ada") == 0) {
+                *prefix = "-- ";
+                *suffix = "";
+                return;
+            }
+            if (strcasecmp(dot, ".vim") == 0 || strcasecmp(dot, ".lisp") == 0 ||
+                strcasecmp(dot, ".el") == 0 || strcasecmp(dot, ".clj") == 0 ||
+                strcasecmp(dot, ".scm") == 0 || strcasecmp(dot, ".asm") == 0) {
+                *prefix = "; ";
+                *suffix = "";
+                return;
+            }
+            if (strcasecmp(dot, ".tex") == 0 || strcasecmp(dot, ".erl") == 0) {
+                *prefix = "% ";
+                *suffix = "";
+                return;
+            }
+            if (strcasecmp(dot, ".java") == 0 || strcasecmp(dot, ".cs") == 0 ||
+                strcasecmp(dot, ".kt") == 0 || strcasecmp(dot, ".swift") == 0 ||
+                strcasecmp(dot, ".php") == 0 || strcasecmp(dot, ".zig") == 0 ||
+                strcasecmp(dot, ".dart") == 0 || strcasecmp(dot, ".scala") == 0 ||
+                strcasecmp(dot, ".scss") == 0 || strcasecmp(dot, ".less") == 0) {
+                *prefix = "// ";
+                *suffix = "";
+                return;
+            }
+            if (strcasecmp(dot, ".rb") == 0 || strcasecmp(dot, ".pl") == 0 ||
+                strcasecmp(dot, ".r") == 0 || strcasecmp(dot, ".jl") == 0 ||
+                strcasecmp(dot, ".nim") == 0) {
+                *prefix = "# ";
+                *suffix = "";
+                return;
+            }
+        }
+    }
+    if (lang == LANG_DATA) {
+        *prefix = "# ";
+        *suffix = "";
+        return;
+    }
+    if (E.lsp_active && E.lsp_cmd[0]) {
+        if (strstr(E.lsp_cmd, "pyright") || strstr(E.lsp_cmd, "pylsp") ||
+            strstr(E.lsp_cmd, "ruff") || strstr(E.lsp_cmd, "jedi") ||
+            strstr(E.lsp_cmd, "bash") || strstr(E.lsp_cmd, "fish")) {
+            *prefix = "# ";
+            *suffix = "";
+            return;
+        }
+        if (strstr(E.lsp_cmd, "lua")) {
+            *prefix = "-- ";
+            *suffix = "";
+            return;
+        }
+        if (strstr(E.lsp_cmd, "clangd") || strstr(E.lsp_cmd, "rust") ||
+            strstr(E.lsp_cmd, "gopls") || strstr(E.lsp_cmd, "typescript") ||
+            strstr(E.lsp_cmd, "vtsls") || strstr(E.lsp_cmd, "zls")) {
+            *prefix = "// ";
+            *suffix = "";
+            return;
+        }
+    }
+    *prefix = "# ";
+    *suffix = "";
+}
+
+static size_t trim_len_ws(const char *s, size_t len) {
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    return len;
+}
+
+static void toggle_comment_lines(WinNode *w, size_t sr, size_t er) {
+    Buffer *b = w->buf;
+    if (b->num_lines == 0) return;
+    if (sr >= b->num_lines) sr = b->num_lines - 1;
+    if (er >= b->num_lines) er = b->num_lines - 1;
+    if (sr > er) { size_t t = sr; sr = er; er = t; }
+
+    const char *pref = "// ";
+    const char *suff = "";
+    get_comment_syntax(b, &pref, &suff);
+
+    size_t pref_len = strlen(pref);
+    size_t suff_len = strlen(suff);
+    size_t pref_trim = trim_len_ws(pref, pref_len);
+    const char *suff_trim = suff;
+    while (*suff_trim == ' ' || *suff_trim == '\t') suff_trim++;
+    size_t suff_trim_len = strlen(suff_trim);
+
+    bool any_nonblank = false;
+    bool all_commented = true;
+    size_t min_indent = (size_t)-1;
+
+    for (size_t r = sr; r <= er; r++) {
+        Line *l = &b->lines[r];
+        size_t ind = 0;
+        while (ind < l->len && (l->data[ind] == ' ' || l->data[ind] == '\t')) ind++;
+        if (ind == l->len) continue;
+        any_nonblank = true;
+        if (ind < min_indent) min_indent = ind;
+        if (l->len - ind < pref_trim || memcmp(l->data + ind, pref_trim ? pref : "", pref_trim) != 0) {
+            all_commented = false;
+        } else if (suff_trim_len > 0) {
+            size_t tlen = trim_len_ws(l->data, l->len);
+            if (tlen < ind + pref_trim + suff_trim_len ||
+                memcmp(l->data + tlen - suff_trim_len, suff_trim, suff_trim_len) != 0) {
+                all_commented = false;
+            }
+        }
+    }
+
+    if (!any_nonblank) {
+        all_commented = false;
+        min_indent = 0;
+    }
+
+    buffer_push_undo(b, w->row, w->col);
+    for (size_t r = sr; r <= er; r++) {
+        Line *l = &b->lines[r];
+        if (all_commented) {
+            size_t ind = 0;
+            while (ind < l->len && (l->data[ind] == ' ' || l->data[ind] == '\t')) ind++;
+            if (ind == l->len) continue;
+            if (l->len - ind >= pref_len && memcmp(l->data + ind, pref, pref_len) == 0) {
+                line_delete_range(l, ind, pref_len);
+            } else if (l->len - ind >= pref_trim && memcmp(l->data + ind, pref_trim ? pref : "", pref_trim) == 0) {
+                line_delete_range(l, ind, pref_trim);
+            }
+            if (suff_trim_len > 0) {
+                size_t tlen = trim_len_ws(l->data, l->len);
+                if (tlen >= suff_len && memcmp(l->data + tlen - suff_len, suff, suff_len) == 0) {
+                    line_delete_range(l, tlen - suff_len, suff_len);
+                } else if (tlen >= suff_trim_len && memcmp(l->data + tlen - suff_trim_len, suff_trim, suff_trim_len) == 0) {
+                    line_delete_range(l, tlen - suff_trim_len, suff_trim_len);
+                }
+            }
+        } else {
+            if (any_nonblank) {
+                size_t ind = 0;
+                while (ind < l->len && (l->data[ind] == ' ' || l->data[ind] == '\t')) ind++;
+                if (ind == l->len) continue;
+            }
+            size_t ins_at = (min_indent <= l->len) ? min_indent : l->len;
+            line_insert_bytes(l, ins_at, pref, pref_len);
+            if (suff_len > 0) {
+                line_insert_bytes(l, l->len, suff, suff_len);
+            }
+        }
+    }
+    b->dirty = true;
+    b->edit_seq++;
+    lsp_did_change(b);
+    clamp_cursor(w, E.mode);
+}
+
 static void process_normal_or_visual_key(int key) {
     WinNode *w = E.cur_win;
     Buffer *b = w->buf;
+
+    if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE) {
+        b->has_last_vis = true;
+        b->last_vis_mode = E.mode;
+        b->last_vis_anchor_row = E.vis_row;
+        b->last_vis_anchor_col = E.vis_col;
+        b->last_vis_cur_row = w->row;
+        b->last_vis_cur_col = w->col;
+    }
 
     if (E.motion_prefix != 0) {
         int mp = E.motion_prefix;
@@ -5957,6 +6173,42 @@ static void process_normal_or_visual_key(int key) {
                 clamp_cursor(w, E.mode);
                 if (E.op_char) {
                     apply_op_motion(w, E.op_char, sr, sc, true, true, true);
+                }
+            } else if (key == 'v') {
+                if (b->has_last_vis && b->num_lines > 0) {
+                    size_t ar = b->last_vis_anchor_row;
+                    size_t ac = b->last_vis_anchor_col;
+                    size_t cr = b->last_vis_cur_row;
+                    size_t cc = b->last_vis_cur_col;
+                    if (ar >= b->num_lines) ar = b->num_lines - 1;
+                    if (cr >= b->num_lines) cr = b->num_lines - 1;
+                    if (ac > b->lines[ar].len) ac = b->lines[ar].len;
+                    if (cc > b->lines[cr].len) cc = b->lines[cr].len;
+                    E.vis_row = ar;
+                    E.vis_col = ac;
+                    w->row = cr;
+                    w->col = cc;
+                    w->pref_col = cc;
+                    E.mode = b->last_vis_mode;
+                    clamp_cursor(w, E.mode);
+                }
+            } else if (key == 'c') {
+                if (E.mode == MODE_VISUAL_LINE) {
+                    size_t sr, er;
+                    visual_line_bounds(&sr, &er);
+                    E.mode = MODE_NORMAL;
+                    toggle_comment_lines(w, sr, er);
+                } else if (E.mode == MODE_VISUAL) {
+                    size_t sr, sc, er, ec;
+                    visual_char_bounds(&sr, &sc, &er, &ec);
+                    E.mode = MODE_NORMAL;
+                    toggle_comment_lines(w, sr, er);
+                } else {
+                    int eff = (E.has_count1 ? E.count1 : 1) * (E.has_count2 ? E.count2 : 1);
+                    size_t sr = w->row;
+                    size_t er = sr + (size_t)(eff > 0 ? eff - 1 : 0);
+                    if (er >= b->num_lines) er = b->num_lines - 1;
+                    toggle_comment_lines(w, sr, er);
                 }
             }
             clear_pending();
