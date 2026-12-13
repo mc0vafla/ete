@@ -4337,7 +4337,6 @@ static void term_exec_csi(char final_ch) {
             E.term_saved_cy = E.term_cy;
             break;
         case 'u':
-        case KEY_CTRL_Z:
             E.term_cx = E.term_saved_cx;
             E.term_cy = E.term_saved_cy;
             break;
@@ -6092,6 +6091,60 @@ static size_t trim_len_ws(const char *s, size_t len) {
     return len;
 }
 
+
+static void indent_lines_range(WinNode *w, size_t sr, size_t er, bool indent, int count) {
+    Buffer *b = w->buf;
+    if (b->num_lines == 0) return;
+    if (sr >= b->num_lines) sr = b->num_lines - 1;
+    if (er >= b->num_lines) er = b->num_lines - 1;
+    if (sr > er) { size_t t = sr; sr = er; er = t; }
+    if (count < 1) count = 1;
+
+    buffer_push_undo(b, w->row, w->col);
+    bool changed = false;
+    for (int rep = 0; rep < count; rep++) {
+        for (size_t r = sr; r <= er; r++) {
+            Line *l = &b->lines[r];
+            if (indent) {
+                if (l->len == 0 && sr != er) continue;
+                line_insert_bytes(l, 0, "    ", TAB_WIDTH);
+                if (r == w->row) {
+                    w->col += TAB_WIDTH;
+                    w->pref_col = w->col;
+                }
+                if (E.mode == MODE_VISUAL && r == E.vis_row) {
+                    E.vis_col += TAB_WIDTH;
+                }
+                changed = true;
+            } else {
+                size_t rem = 0;
+                if (l->len > 0 && l->data[0] == '\t') {
+                    rem = 1;
+                } else {
+                    while (rem < TAB_WIDTH && rem < l->len && l->data[rem] == ' ') rem++;
+                }
+                if (rem > 0) {
+                    line_delete_range(l, 0, rem);
+                    if (r == w->row) {
+                        w->col = (w->col >= rem) ? (w->col - rem) : 0;
+                        w->pref_col = w->col;
+                    }
+                    if (E.mode == MODE_VISUAL && r == E.vis_row) {
+                        E.vis_col = (E.vis_col >= rem) ? (E.vis_col - rem) : 0;
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (changed) {
+        b->dirty = true;
+        b->edit_seq++;
+        lsp_did_change(b);
+    }
+    clamp_cursor(w, E.mode);
+}
+
 static void toggle_comment_lines(WinNode *w, size_t sr, size_t er) {
     Buffer *b = w->buf;
     if (b->num_lines == 0) return;
@@ -6832,7 +6885,29 @@ static void process_normal_or_visual_key(int key) {
             E.motion_prefix = key;
             break;
 
+        case '>':
+        case '<': {
+            bool is_indent = (key == '>');
+            if (E.mode == MODE_VISUAL_LINE) {
+                size_t sr, er;
+                visual_line_bounds(&sr, &er);
+                indent_lines_range(w, sr, er, is_indent, eff_count);
+            } else if (E.mode == MODE_VISUAL) {
+                size_t sr, sc, er, ec;
+                visual_char_bounds(&sr, &sc, &er, &ec);
+                indent_lines_range(w, sr, er, is_indent, eff_count);
+            } else {
+                size_t sr = w->row;
+                size_t er = sr + (size_t)(eff_count > 0 ? eff_count - 1 : 0);
+                if (er >= b->num_lines) er = b->num_lines - 1;
+                indent_lines_range(w, sr, er, is_indent, 1);
+            }
+            clear_pending();
+            break;
+        }
+
         case 'u':
+        case KEY_CTRL_Z:
             clear_pending();
             for (int i = 0; i < eff_count; i++) buffer_undo(w);
             clamp_cursor(w, MODE_NORMAL);
