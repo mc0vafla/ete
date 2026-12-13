@@ -52,6 +52,7 @@ enum {
     KEY_CTRL_S = 19,
     KEY_CTRL_W = 23,
     KEY_CTRL_X = 24,
+    KEY_CTRL_Z = 26,
     KEY_ESC = 27,
     KEY_BACKSPACE = 127,
     KEY_ARROW_LEFT = 1000,
@@ -4305,6 +4306,7 @@ static void term_exec_csi(char final_ch) {
             E.term_saved_cy = E.term_cy;
             break;
         case 'u':
+        case KEY_CTRL_Z:
             E.term_cx = E.term_saved_cx;
             E.term_cy = E.term_saved_cy;
             break;
@@ -5846,6 +5848,16 @@ static void process_insert_key(int key) {
         case KEY_CTRL_E:
             delete_word_forward();
             comp_update();
+            break;
+        case KEY_CTRL_Z:
+            buffer_undo(w);
+            clamp_cursor(w, MODE_INSERT);
+            E.comp_open = false;
+            break;
+        case KEY_CTRL_R:
+            buffer_redo(w);
+            clamp_cursor(w, MODE_INSERT);
+            E.comp_open = false;
             break;
         case KEY_TAB:
             if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + 1) % E.comp_count;
