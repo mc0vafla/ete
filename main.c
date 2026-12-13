@@ -1476,6 +1476,7 @@ static void resolve_path_from_cur_file(const char *raw_path, char *out, size_t c
     }
 }
 
+static void lsp_ensure_for_buffer(Buffer *b);
 static void win_split(SplitType st, const char *filename) {
     WinNode *target = E.cur_win;
     Buffer *nbuf = target->buf;
@@ -1510,6 +1511,7 @@ static void win_split(SplitType st, const char *filename) {
     w1->parent = target;
     w2->parent = target;
     E.cur_win = w2;
+    if (filename && filename[0]) lsp_ensure_for_buffer(nbuf);
 }
 
 static void win_close_current(bool force) {
@@ -2855,11 +2857,20 @@ static void lsp_did_open(Buffer *b) {
     if (b->filename) {
         const char *ext = strrchr(b->filename, '.');
         if (ext) {
-            if (strcmp(ext, ".py") == 0) lang = "python";
-            else if (strcmp(ext, ".js") == 0) lang = "javascript";
-            else if (strcmp(ext, ".rs") == 0) lang = "rust";
-            else if (strcmp(ext, ".go") == 0) lang = "go";
-            else if (strcmp(ext, ".cpp") == 0 || strcmp(ext, ".hpp") == 0) lang = "cpp";
+            if (strcasecmp(ext, ".py") == 0) lang = "python";
+            else if (strcasecmp(ext, ".js") == 0) lang = "javascript";
+            else if (strcasecmp(ext, ".jsx") == 0) lang = "javascriptreact";
+            else if (strcasecmp(ext, ".ts") == 0) lang = "typescript";
+            else if (strcasecmp(ext, ".tsx") == 0) lang = "typescriptreact";
+            else if (strcasecmp(ext, ".rs") == 0) lang = "rust";
+            else if (strcasecmp(ext, ".go") == 0) lang = "go";
+            else if (strcasecmp(ext, ".lua") == 0) lang = "lua";
+            else if (strcasecmp(ext, ".sh") == 0 || strcasecmp(ext, ".bash") == 0 || strcasecmp(ext, ".zsh") == 0) lang = "shellscript";
+            else if (strcasecmp(ext, ".fish") == 0) lang = "fish";
+            else if (strcasecmp(ext, ".json") == 0) lang = "json";
+            else if (strcasecmp(ext, ".html") == 0 || strcasecmp(ext, ".htm") == 0) lang = "html";
+            else if (strcasecmp(ext, ".css") == 0 || strcasecmp(ext, ".scss") == 0) lang = "css";
+            else if (strcasecmp(ext, ".cpp") == 0 || strcasecmp(ext, ".cc") == 0 || strcasecmp(ext, ".cxx") == 0 || strcasecmp(ext, ".hpp") == 0 || strcasecmp(ext, ".hh") == 0 || strcasecmp(ext, ".hxx") == 0) lang = "cpp";
         }
     }
     ABuf ab = {0};
@@ -2994,6 +3005,85 @@ static void lsp_start(const char *cmd) {
     lsp_did_open(E.cur_win->buf);
     set_status(false, "LSP started: %s", cmd);
 }
+
+static bool cmd_in_path(const char *cmd) {
+    if (!cmd || !cmd[0]) return false;
+    char bin[256];
+    size_t i = 0;
+    while (cmd[i] && cmd[i] != ' ' && i + 1 < sizeof(bin)) {
+        bin[i] = cmd[i];
+        i++;
+    }
+    bin[i] = '\0';
+    if (!bin[0]) return false;
+    if (strchr(bin, '/')) return access(bin, X_OK) == 0;
+    const char *path_env = getenv("PATH");
+    if (!path_env || !path_env[0]) return false;
+    char *copy = strdup(path_env);
+    if (!copy) return false;
+    bool found = false;
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(copy, ":", &saveptr); tok; tok = strtok_r(NULL, ":", &saveptr)) {
+        char full[PATH_MAX];
+        snprintf(full, sizeof(full), "%s/%s", tok[0] ? tok : ".", bin);
+        if (access(full, X_OK) == 0) {
+            found = true;
+            break;
+        }
+    }
+    free(copy);
+    return found;
+}
+
+static const char *lsp_server_for_filename(const char *filename) {
+    if (!filename || !filename[0]) return NULL;
+    const char *slash = strrchr(filename, '/');
+    const char *base = slash ? slash + 1 : filename;
+    const char *ext = strrchr(base, '.');
+    if (!ext || !ext[1]) return NULL;
+    if (strcasecmp(ext, ".c") == 0 || strcasecmp(ext, ".h") == 0 ||
+        strcasecmp(ext, ".cpp") == 0 || strcasecmp(ext, ".cc") == 0 ||
+        strcasecmp(ext, ".cxx") == 0 || strcasecmp(ext, ".hpp") == 0 ||
+        strcasecmp(ext, ".hh") == 0 || strcasecmp(ext, ".hxx") == 0) {
+        if (cmd_in_path("clangd")) return "clangd";
+    } else if (strcasecmp(ext, ".py") == 0) {
+        if (cmd_in_path("pyright-langserver")) return "pyright-langserver --stdio";
+        if (cmd_in_path("pylsp")) return "pylsp";
+        if (cmd_in_path("jedi-language-server")) return "jedi-language-server";
+    } else if (strcasecmp(ext, ".rs") == 0) {
+        if (cmd_in_path("rust-analyzer")) return "rust-analyzer";
+    } else if (strcasecmp(ext, ".go") == 0) {
+        if (cmd_in_path("gopls")) return "gopls";
+    } else if (strcasecmp(ext, ".js") == 0 || strcasecmp(ext, ".jsx") == 0 ||
+               strcasecmp(ext, ".ts") == 0 || strcasecmp(ext, ".tsx") == 0) {
+        if (cmd_in_path("typescript-language-server")) return "typescript-language-server --stdio";
+    } else if (strcasecmp(ext, ".lua") == 0) {
+        if (cmd_in_path("lua-language-server")) return "lua-language-server";
+    } else if (strcasecmp(ext, ".sh") == 0 || strcasecmp(ext, ".bash") == 0 || strcasecmp(ext, ".zsh") == 0) {
+        if (cmd_in_path("bash-language-server")) return "bash-language-server start";
+    } else if (strcasecmp(ext, ".fish") == 0) {
+        if (cmd_in_path("fish-lsp")) return "fish-lsp start";
+    } else if (strcasecmp(ext, ".json") == 0) {
+        if (cmd_in_path("vscode-json-language-server")) return "vscode-json-language-server --stdio";
+    } else if (strcasecmp(ext, ".html") == 0 || strcasecmp(ext, ".htm") == 0) {
+        if (cmd_in_path("vscode-html-language-server")) return "vscode-html-language-server --stdio";
+    } else if (strcasecmp(ext, ".css") == 0 || strcasecmp(ext, ".scss") == 0) {
+        if (cmd_in_path("vscode-css-language-server")) return "vscode-css-language-server --stdio";
+    }
+    return NULL;
+}
+
+static void lsp_ensure_for_buffer(Buffer *b) {
+    if (!b || !b->filename || !b->filename[0]) return;
+    const char *srv = lsp_server_for_filename(b->filename);
+    if (!srv) return;
+    if (E.lsp_active && strcmp(E.lsp_cmd, srv) == 0) {
+        if (b->lsp_version == 0) lsp_did_open(b);
+        return;
+    }
+    lsp_start(srv);
+}
+
 
 static bool json_find_int(const char *s, const char *key, long *out) {
     char pat[64];
@@ -3315,6 +3405,7 @@ static void open_file_in_current_win(const char *raw_path) {
     E.cur_win->row_off = 0;
     E.cur_win->col_off = 0;
     E.cur_win->sub_row_off = 0;
+    lsp_ensure_for_buffer(found);
 }
 
 static void execute_command(const char *raw) {
@@ -3904,6 +3995,97 @@ static bool is_cell_selected(const WinNode *w, size_t r, size_t c) {
     return false;
 }
 
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static bool color_literal_at(const Line *l, size_t pos, size_t *out_end, int *out_r, int *out_g, int *out_b) {
+    if (!l || pos >= l->len) return false;
+    const char *s = l->data;
+    size_t len = l->len;
+
+    if (s[pos] == '#') {
+        if (pos > 0 && isalnum((unsigned char)s[pos - 1])) return false;
+        size_t j = pos + 1;
+        while (j < len && isxdigit((unsigned char)s[j])) j++;
+        size_t dlen = j - (pos + 1);
+        if (j < len && isalnum((unsigned char)s[j])) return false;
+        if (dlen == 3) {
+            int r = hex_val(s[pos + 1]);
+            int g = hex_val(s[pos + 2]);
+            int b = hex_val(s[pos + 3]);
+            *out_r = r * 17;
+            *out_g = g * 17;
+            *out_b = b * 17;
+            *out_end = j;
+            return true;
+        }
+        if (dlen == 6 || dlen == 8) {
+            *out_r = hex_val(s[pos + 1]) * 16 + hex_val(s[pos + 2]);
+            *out_g = hex_val(s[pos + 3]) * 16 + hex_val(s[pos + 4]);
+            *out_b = hex_val(s[pos + 5]) * 16 + hex_val(s[pos + 6]);
+            *out_end = j;
+            return true;
+        }
+        return false;
+    }
+
+    if ((s[pos] == 'r' || s[pos] == 'R') && pos + 4 < len) {
+        if (pos > 0 && is_word_char((unsigned char)s[pos - 1])) return false;
+        bool is_rgba = false;
+        size_t p = pos;
+        if (strncasecmp(s + pos, "rgba", 4) == 0) {
+            is_rgba = true;
+            p = pos + 4;
+        } else if (strncasecmp(s + pos, "rgb", 3) == 0) {
+            p = pos + 3;
+        } else {
+            return false;
+        }
+        while (p < len && s[p] == ' ') p++;
+        if (p >= len || s[p] != '(') return false;
+        p++;
+        int vals[3] = {0, 0, 0};
+        for (int k = 0; k < 3; k++) {
+            while (p < len && s[p] == ' ') p++;
+            if (p >= len || !isdigit((unsigned char)s[p])) return false;
+            long v = 0;
+            while (p < len && isdigit((unsigned char)s[p])) {
+                v = v * 10 + (s[p] - '0');
+                if (v > 255) return false;
+                p++;
+            }
+            vals[k] = (int)v;
+            while (p < len && s[p] == ' ') p++;
+            if (k < 2) {
+                if (p >= len || s[p] != ',') return false;
+                p++;
+            }
+        }
+        if (is_rgba) {
+            while (p < len && s[p] == ' ') p++;
+            if (p < len && s[p] == ',') {
+                p++;
+                while (p < len && s[p] != ')') {
+                    if (s[p] == '\0' || s[p] == '(') return false;
+                    p++;
+                }
+            }
+        }
+        while (p < len && s[p] == ' ') p++;
+        if (p >= len || s[p] != ')') return false;
+        *out_r = vals[0];
+        *out_g = vals[1];
+        *out_b = vals[2];
+        *out_end = p + 1;
+        return true;
+    }
+    return false;
+}
+
 static void line_pos_to_wrap_coords(const Line *l, size_t byte_col, int text_cols,
                                     size_t *out_wrow, int *out_wcol) {
     if (text_cols < 1) text_cols = 1;
@@ -3911,7 +4093,23 @@ static void line_pos_to_wrap_coords(const Line *l, size_t byte_col, int text_col
     size_t wrow = 0;
     int wcol = 0;
     size_t vcol = 0;
+    size_t swatch_at = (size_t)-1;
     for (size_t i = 0; i < byte_col; ) {
+        if (i == swatch_at) {
+            for (int k = 0; k < 2; k++) {
+                if (wcol >= text_cols) {
+                    wrow++;
+                    wcol = 0;
+                }
+                wcol++;
+            }
+            swatch_at = (size_t)-1;
+        }
+        size_t cend = 0;
+        int cr = 0, cg = 0, cb = 0;
+        if (swatch_at == (size_t)-1 && color_literal_at(l, i, &cend, &cr, &cg, &cb)) {
+            swatch_at = cend;
+        }
         if (l->data[i] == '\t') {
             size_t adv = TAB_WIDTH - (vcol % TAB_WIDTH);
             for (size_t s = 0; s < adv; s++) {
@@ -3947,7 +4145,23 @@ static size_t line_wrap_rows(const Line *l, int text_cols) {
     size_t wrow = 0;
     int wcol = 0;
     size_t vcol = 0;
+    size_t swatch_at = (size_t)-1;
     for (size_t i = 0; i < l->len; ) {
+        if (i == swatch_at) {
+            for (int k = 0; k < 2; k++) {
+                if (wcol >= text_cols) {
+                    wrow++;
+                    wcol = 0;
+                }
+                wcol++;
+            }
+            swatch_at = (size_t)-1;
+        }
+        size_t cend = 0;
+        int cr = 0, cg = 0, cb = 0;
+        if (swatch_at == (size_t)-1 && color_literal_at(l, i, &cend, &cr, &cg, &cb)) {
+            swatch_at = cend;
+        }
         if (l->data[i] == '\t') {
             size_t adv = TAB_WIDTH - (vcol % TAB_WIDTH);
             for (size_t s = 0; s < adv; s++) {
@@ -3967,6 +4181,15 @@ static size_t line_wrap_rows(const Line *l, int text_cols) {
             wcol++;
             vcol++;
             i = utf8_next(l->data, l->len, i);
+        }
+    }
+    if (swatch_at == l->len) {
+        for (int k = 0; k < 2; k++) {
+            if (wcol >= text_cols) {
+                wrow++;
+                wcol = 0;
+            }
+            wcol++;
         }
     }
     return wrow + 1;
@@ -4098,6 +4321,8 @@ static void render_window(ABuf *ab, WinNode *node) {
         size_t tok_end = 0;
         const char *cur_col = NULL;
         bool row_started = false;
+        size_t swatch_at = (size_t)-1;
+        int sw_r = 0, sw_g = 0, sw_b = 0;
 
         if (skip_sub == 0) {
             ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
@@ -4118,6 +4343,51 @@ static void render_window(ABuf *ab, WinNode *node) {
         }
 
         while (i < l->len && y < text_rows) {
+            if (i == swatch_at) {
+                for (int k = 0; k < 2 && y < text_rows; k++) {
+                    if (printed_cols >= text_cols) {
+                        if (sub_row >= skip_sub) {
+                            if (in_sel) { ab_append(ab, "\x1b[0m", 4); in_sel = false; }
+                            else if (is_cur_line) ab_append(ab, "\x1b[0m", 4);
+                            y++;
+                            if (y >= text_rows) break;
+                        }
+                        sub_row++;
+                        printed_cols = 0;
+                        row_started = false;
+                    }
+                    if (sub_row >= skip_sub) {
+                        if (!row_started) {
+                            ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
+                            if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                            for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
+                            row_started = true;
+                        }
+                        if (in_sel) {
+                            ab_append(ab, "\x1b[0m", 4);
+                            if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                            in_sel = false;
+                        }
+                        if (k == 0) {
+                            ab_append(ab, " ", 1);
+                        } else {
+                            ab_printf(ab, "\x1b[38;2;%d;%d;%dm\xe2\x96\xa0\x1b[0m", sw_r, sw_g, sw_b);
+                            if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                        }
+                    }
+                    printed_cols++;
+                }
+                swatch_at = (size_t)-1;
+                if (y >= text_rows) break;
+            }
+            if (swatch_at == (size_t)-1) {
+                size_t cend = 0;
+                int cr = 0, cg = 0, cb = 0;
+                if (color_literal_at(l, i, &cend, &cr, &cg, &cb)) {
+                    swatch_at = cend;
+                    sw_r = cr; sw_g = cg; sw_b = cb;
+                }
+            }
             bool sel = is_cell_selected(w, filerow, i);
             bool hl = false;
             for (int h = 0; h < hl_count; h++) {
@@ -4209,6 +4479,41 @@ static void render_window(ABuf *ab, WinNode *node) {
             i = next_i;
         }
 
+        if (swatch_at == l->len && y < text_rows) {
+            for (int k = 0; k < 2 && y < text_rows; k++) {
+                if (printed_cols >= text_cols) {
+                    if (sub_row >= skip_sub) {
+                        if (in_sel) { ab_append(ab, "\x1b[0m", 4); in_sel = false; }
+                        else if (is_cur_line) ab_append(ab, "\x1b[0m", 4);
+                        y++;
+                        if (y >= text_rows) break;
+                    }
+                    sub_row++;
+                    printed_cols = 0;
+                    row_started = false;
+                }
+                if (sub_row >= skip_sub) {
+                    if (!row_started) {
+                        ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
+                        if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                        for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
+                        row_started = true;
+                    }
+                    if (in_sel) {
+                        ab_append(ab, "\x1b[0m", 4);
+                        if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                        in_sel = false;
+                    }
+                    if (k == 0) {
+                        ab_append(ab, " ", 1);
+                    } else {
+                        ab_printf(ab, "\x1b[38;2;%d;%d;%dm\xe2\x96\xa0\x1b[0m", sw_r, sw_g, sw_b);
+                        if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                    }
+                }
+                printed_cols++;
+            }
+        }
         if (y < text_rows) {
             if (!row_started) {
                 ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
@@ -5310,7 +5615,7 @@ static const char *const help_lines[] = {
     "  :sp  :vsp               Horizontal / vertical split",
     "  :!cmd                   Run shell command",
     "  :lsp <cmd>  :lsp-stop   Start / stop LSP server",
-    "  K                       LSP hover info (in Normal mode)",
+    "  K                       Open manual (man) for word in terminal",
     "  Ctrl+Q                  Force quit"
 };
 
@@ -5776,6 +6081,7 @@ static void tree_open_file(const char *path) {
     E.cur_win->row_off = 0;
     E.cur_win->col_off = 0;
     tree_close_reset();
+    lsp_ensure_for_buffer(found);
 }
 
 static void tree_icon_for(const TreeEntry *e, const char **icon, const char **color) {
@@ -6983,6 +7289,48 @@ static void toggle_comment_lines(WinNode *w, size_t sr, size_t er) {
     clamp_cursor(w, E.mode);
 }
 
+static bool is_man_word_char(unsigned char c) {
+    return is_word_char(c) || c == '-' || c == '.';
+}
+
+static void open_man_in_term(void) {
+    if (!E.cur_win || !E.cur_win->buf) return;
+    WinNode *w = E.cur_win;
+    Line *l = &w->buf->lines[w->row];
+    if (l->len == 0) {
+        set_status(true, "No word under cursor");
+        return;
+    }
+    size_t col = (w->col < l->len) ? w->col : l->len - 1;
+    if (!is_man_word_char((unsigned char)l->data[col])) {
+        set_status(true, "No word under cursor");
+        return;
+    }
+    size_t s = col;
+    while (s > 0 && is_man_word_char((unsigned char)l->data[s - 1])) s--;
+    size_t e = col + 1;
+    while (e < l->len && is_man_word_char((unsigned char)l->data[e])) e++;
+    size_t wlen = e - s;
+    if (wlen == 0 || wlen >= 128) {
+        set_status(true, "No word under cursor");
+        return;
+    }
+    char word[128];
+    memcpy(word, l->data + s, wlen);
+    word[wlen] = '\0';
+
+    if (!E.term_open) term_toggle_right();
+    if (!E.term_open || E.term_fd < 0) return;
+    E.term_focused = true;
+    E.tree_focused = false;
+    char cmd[160];
+    int n = snprintf(cmd, sizeof(cmd), "man %s\n", word);
+    if (n > 0) {
+        ssize_t r = write(E.term_fd, cmd, (size_t)n);
+        (void)r;
+    }
+}
+
 static void process_normal_or_visual_key(int key) {
     WinNode *w = E.cur_win;
     Buffer *b = w->buf;
@@ -7794,7 +8142,7 @@ static void process_normal_or_visual_key(int key) {
 
         case 'K':
             clear_pending();
-            lsp_request_pos("textDocument/hover", &E.lsp_hover_id);
+            open_man_in_term();
             break;
 
         case KEY_MOUSE:
@@ -8022,6 +8370,7 @@ int main(int argc, char **argv) {
     E.lsp_pid = -1;
     E.term_fd = -1;
     E.term_pid = -1;
+    lsp_ensure_for_buffer(b);
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTTIN, SIG_IGN);
