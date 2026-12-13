@@ -4044,7 +4044,7 @@ static void render_window(ABuf *ab, WinNode *node) {
     if (mlen > w->width) mlen = w->width;
     ab_append(ab, mcol, strlen(mcol));
     ab_append(ab, mode_seg, (size_t)mlen);
-    const char *fcol = active_ed ? "\x1b[48;5;234;38;5;254m" : "\x1b[48;5;233;38;5;245m";
+    const char *fcol = active_ed ? "\x1b[0;38;5;254m" : "\x1b[0;38;5;245m";
     ab_append(ab, fcol, strlen(fcol));
     if (mlen + flen > w->width) flen = w->width - mlen;
     if (flen > 0) ab_append(ab, file_seg, (size_t)flen);
