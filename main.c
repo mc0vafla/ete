@@ -4476,6 +4476,7 @@ static void term_toggle_right(void) {
         cmd_out_close();
         return;
     }
+    if (E.mode != MODE_NORMAL) return;
     if (E.tree_open) {
         E.tree_open = false;
         E.tree_focused = false;
@@ -5098,6 +5099,7 @@ static void tree_go_up(void) {
 
 static void tree_toggle(void) {
     if (!E.tree_open) {
+        if (E.mode != MODE_NORMAL) return;
         if (E.term_open) term_close();
         E.tree_open = true;
         E.tree_focused = true;
@@ -5795,9 +5797,6 @@ static void process_insert_key(int key) {
             w->pref_col = w->col;
             clamp_cursor(w, MODE_NORMAL);
             lsp_did_change(w->buf);
-            break;
-        case KEY_CTRL_D:
-            term_toggle_right();
             break;
         case KEY_CTRL_S:
             E.comp_open = false;
@@ -6846,11 +6845,11 @@ static void process_normal_or_visual_key(int key) {
 
         case KEY_CTRL_D:
             clear_pending();
-            term_toggle_right();
+            if (E.mode == MODE_NORMAL) term_toggle_right();
             break;
         case KEY_CTRL_N:
             clear_pending();
-            tree_toggle();
+            if (E.mode == MODE_NORMAL) tree_toggle();
             break;
         case KEY_ALT_H:
             clear_pending();
