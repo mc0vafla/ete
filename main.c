@@ -1566,8 +1566,17 @@ static void tab_create(void) {
         E.tabs[E.cur_tab].root = E.root;
         E.tabs[E.cur_tab].cur_win = E.cur_win;
     }
-    Buffer *nb = buffer_create();
+    WinNode *cur = E.cur_win;
+    Buffer *nb = (cur && cur->buf) ? cur->buf : buffer_create();
     WinNode *nw = win_create_leaf(nb);
+    if (cur) {
+        nw->row = cur->row;
+        nw->col = cur->col;
+        nw->pref_col = cur->pref_col;
+        nw->row_off = cur->row_off;
+        nw->col_off = cur->col_off;
+        nw->sub_row_off = cur->sub_row_off;
+    }
     int idx = E.num_tabs++;
     E.tabs[idx].root = nw;
     E.tabs[idx].cur_win = nw;
@@ -5664,6 +5673,7 @@ static const char *const help_lines[] = {
     "  Space i / u             Vertical / horizontal split",
     "  Space c                 Create new tab",
     "  Space n / Space p       Next / previous tab",
+    "  Space 1..9              Switch to tab by number",
     "  Space x                 Close current split pane or tab",
     "  Space c h               Open this keybindings window (/, n, N search)",
     "  m                       Open file manager",
@@ -7372,6 +7382,35 @@ static void handle_mouse_event(void) {
         }
         E.term_focused = false;
         E.tree_focused = false;
+        if (E.num_tabs > 1 && my == 0) {
+            int ed_left = E.tree_open ? (E.tree_width + 1) : 0;
+            int ed_cols = E.screen_cols - ed_left - (E.term_open ? (E.screen_cols - E.term_left + 1) : 0);
+            if (ed_cols < 8) ed_cols = 8;
+            if (mx >= ed_left && mx < ed_left + ed_cols) {
+                int rel_x = mx - ed_left;
+                int used = 0;
+                for (int i = 0; i < E.num_tabs && used < ed_cols; i++) {
+                    WinNode *tw = (i == E.cur_tab) ? E.cur_win : E.tabs[i].cur_win;
+                    const char *fname = (tw && tw->buf && tw->buf->filename && tw->buf->filename[0]) ? tw->buf->filename : "[No Name]";
+                    const char *sl = strrchr(fname, '/');
+                    const char *base = sl ? sl + 1 : fname;
+                    bool dirty = (tw && tw->buf && tw->buf->dirty);
+                    char lbl[96];
+                    snprintf(lbl, sizeof(lbl), " %d:%s%s ", i + 1, base, dirty ? "+" : "");
+                    int llen = (int)strlen(lbl);
+                    if (used + llen > ed_cols) llen = ed_cols - used;
+                    if (llen <= 0) break;
+                    if (rel_x >= used && rel_x < used + llen) {
+                        E.mouse_dragging = false;
+                        tab_switch(i);
+                        return;
+                    }
+                    used += llen;
+                }
+                E.mouse_dragging = false;
+                return;
+            }
+        }
         WinNode *leaves[64];
         size_t count = 0;
         win_collect_leaves(E.root, leaves, &count, 64);
@@ -8013,6 +8052,12 @@ static void process_normal_or_visual_key(int key) {
             if (key == 'p') {
                 clear_pending();
                 tab_prev();
+                return;
+            }
+            if (key >= '1' && key <= '9') {
+                clear_pending();
+                int idx = key - '1';
+                if (idx < E.num_tabs) tab_switch(idx);
                 return;
             }
             if (key == 'h' || key == 'j' || key == 'k' || key == 'l') {
