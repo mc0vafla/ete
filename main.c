@@ -165,6 +165,13 @@ typedef struct {
     size_t cap;
 } ABuf;
 
+#define MAX_TABS 32
+
+typedef struct TabPage {
+    WinNode *root;
+    WinNode *cur_win;
+} TabPage;
+
 typedef struct {
     struct termios orig_termios;
     bool raw_enabled;
@@ -182,6 +189,9 @@ typedef struct {
     size_t vis_col;
     WinNode *root;
     WinNode *cur_win;
+    TabPage tabs[MAX_TABS];
+    int num_tabs;
+    int cur_tab;
     Buffer **buffers;
     size_t num_buffers;
     char cmd_buf[512];
@@ -1535,10 +1545,86 @@ static void win_split(SplitType st, const char *filename) {
     if (filename && filename[0]) lsp_ensure_for_buffer(nbuf);
 }
 
+static void tab_switch(int idx) {
+    if (idx < 0 || idx >= E.num_tabs || idx == E.cur_tab) return;
+    if (E.cur_tab >= 0 && E.cur_tab < E.num_tabs) {
+        E.tabs[E.cur_tab].root = E.root;
+        E.tabs[E.cur_tab].cur_win = E.cur_win;
+    }
+    E.cur_tab = idx;
+    E.root = E.tabs[idx].root;
+    E.cur_win = E.tabs[idx].cur_win;
+    if (E.cur_win && E.cur_win->buf) lsp_ensure_for_buffer(E.cur_win->buf);
+}
+
+static void tab_create(void) {
+    if (E.num_tabs >= MAX_TABS) {
+        set_status(true, "Max tabs reached");
+        return;
+    }
+    if (E.cur_tab >= 0 && E.cur_tab < E.num_tabs) {
+        E.tabs[E.cur_tab].root = E.root;
+        E.tabs[E.cur_tab].cur_win = E.cur_win;
+    }
+    Buffer *nb = buffer_create();
+    WinNode *nw = win_create_leaf(nb);
+    int idx = E.num_tabs++;
+    E.tabs[idx].root = nw;
+    E.tabs[idx].cur_win = nw;
+    E.cur_tab = idx;
+    E.root = nw;
+    E.cur_win = nw;
+}
+
+static void tab_next(void) {
+    if (E.num_tabs > 1) tab_switch((E.cur_tab + 1) % E.num_tabs);
+}
+
+static void tab_prev(void) {
+    if (E.num_tabs > 1) tab_switch((E.cur_tab + E.num_tabs - 1) % E.num_tabs);
+}
+
+static void render_tabline(ABuf *ab, int ed_left, int ed_cols) {
+    if (E.num_tabs <= 1 || ed_cols < 4) return;
+    ab_printf(ab, "\x1b[1;%dH", ed_left + 1);
+    int used = 0;
+    for (int i = 0; i < E.num_tabs && used < ed_cols; i++) {
+        WinNode *tw = (i == E.cur_tab) ? E.cur_win : E.tabs[i].cur_win;
+        const char *fname = (tw && tw->buf && tw->buf->filename && tw->buf->filename[0]) ? tw->buf->filename : "[No Name]";
+        const char *sl = strrchr(fname, '/');
+        const char *base = sl ? sl + 1 : fname;
+        bool dirty = (tw && tw->buf && tw->buf->dirty);
+        char lbl[96];
+        snprintf(lbl, sizeof(lbl), " %d:%s%s ", i + 1, base, dirty ? "+" : "");
+        int llen = (int)strlen(lbl);
+        if (used + llen > ed_cols) llen = ed_cols - used;
+        if (llen <= 0) break;
+        if (i == E.cur_tab) ab_str(ab, "\x1b[48;5;212;38;5;232;1m");
+        else ab_str(ab, "\x1b[48;5;236;38;5;250m");
+        ab_append(ab, lbl, (size_t)llen);
+        used += llen;
+    }
+    ab_str(ab, "\x1b[48;5;235m");
+    for (int k = used; k < ed_cols; k++) ab_append(ab, " ", 1);
+    ab_str(ab, "\x1b[0m");
+}
+
 static void win_close_current(bool force) {
     if (E.cur_win == E.root) {
         if (!force && E.cur_win->buf->dirty) {
             set_status(true, "E37: No write since last change (add ! to override)");
+            return;
+        }
+        if (E.num_tabs > 1) {
+            free(E.root);
+            for (int i = E.cur_tab; i + 1 < E.num_tabs; i++) {
+                E.tabs[i] = E.tabs[i + 1];
+            }
+            E.num_tabs--;
+            if (E.cur_tab >= E.num_tabs) E.cur_tab = E.num_tabs - 1;
+            E.root = E.tabs[E.cur_tab].root;
+            E.cur_win = E.tabs[E.cur_tab].cur_win;
+            if (E.cur_win && E.cur_win->buf) lsp_ensure_for_buffer(E.cur_win->buf);
             return;
         }
         E.should_quit = true;
@@ -5576,7 +5662,9 @@ static const char *const help_lines[] = {
     "  f<c> / F<c>             Find char forward / backward on line",
     "  Space h / j / k / l     Move focus between split panes",
     "  Space i / u             Vertical / horizontal split",
-    "  Space x                 Close current split pane",
+    "  Space c                 Create new tab",
+    "  Space n / Space p       Next / previous tab",
+    "  Space x                 Close current split pane or tab",
     "  Space c h               Open this keybindings window (/, n, N search)",
     "  m                       Open file manager",
     "",
@@ -6889,11 +6977,15 @@ static void editor_refresh_screen(void) {
         }
     }
     if (ed_cols < 8) ed_cols = 8;
-    win_compute_layout(E.root, 0, ed_left, E.screen_rows - 1, ed_cols);
+    int tab_h = (E.num_tabs > 1) ? 1 : 0;
+    int ed_h = E.screen_rows - 1 - tab_h;
+    if (ed_h < 2) ed_h = 2;
+    win_compute_layout(E.root, tab_h, ed_left, ed_h, ed_cols);
 
     ABuf ab = {0};
     ab_append(&ab, "\x1b[?25l", 6);
     tree_render(&ab);
+    render_tabline(&ab, ed_left, ed_cols);
     render_window(&ab, E.root);
     term_render(&ab);
     render_cmd_out_panel(&ab);
@@ -7898,7 +7990,29 @@ static void process_normal_or_visual_key(int key) {
             return;
         } else if (sp == 1) {
             if (key == 'c') {
-                E.space_seq = 2;
+                int nb = read_byte_timeout(220);
+                if (nb == 'h') {
+                    clear_pending();
+                    E.help_open = true;
+                    E.help_off = 0;
+                    E.help_search_active = false;
+                    E.help_query[0] = '\0';
+                    E.help_qlen = 0;
+                    E.help_has_match = false;
+                    return;
+                }
+                clear_pending();
+                tab_create();
+                return;
+            }
+            if (key == 'n') {
+                clear_pending();
+                tab_next();
+                return;
+            }
+            if (key == 'p') {
+                clear_pending();
+                tab_prev();
                 return;
             }
             if (key == 'h' || key == 'j' || key == 'k' || key == 'l') {
@@ -8924,6 +9038,10 @@ int main(int argc, char **argv) {
     }
     E.root = win_create_leaf(b);
     E.cur_win = E.root;
+    E.tabs[0].root = E.root;
+    E.tabs[0].cur_win = E.cur_win;
+    E.num_tabs = 1;
+    E.cur_tab = 0;
     E.lsp_to_fd = -1;
     E.lsp_from_fd = -1;
     E.lsp_pid = -1;
