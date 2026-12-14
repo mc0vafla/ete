@@ -88,9 +88,17 @@ typedef struct {
 } Line;
 
 #define MAX_UNDO 256
+#define MAX_UNDO_BYTES (32ULL * 1024ULL * 1024ULL)
 
 typedef struct {
-    Line *lines;
+    size_t off;
+    size_t len;
+} UndoLine;
+
+typedef struct {
+    char *blob;
+    size_t blob_len;
+    UndoLine *lines;
     size_t num_lines;
     size_t row;
     size_t col;
@@ -326,9 +334,9 @@ typedef struct FMEntry {
 } FMEntry;
 
 typedef struct TreeEntry {
-    char name[256];
-    char path[PATH_MAX];
-    char link_target[128];
+    char *name;
+    char *path;
+    char *link_target;
     int depth;
     bool is_dir;
     bool is_link;
@@ -336,6 +344,7 @@ typedef struct TreeEntry {
 } TreeEntry;
 
 static Editor E;
+static ABuf E_render_ab = {0};
 static volatile sig_atomic_t winch_received = 0;
 static void term_poll(void);
 static void lsp_poll(void);
@@ -676,7 +685,7 @@ static int read_key(void) {
 }
 
 static void line_init(Line *l, const char *s, size_t len) {
-    l->cap = len + 16;
+    l->cap = len + 1;
     l->data = malloc(l->cap);
     if (!l->data) die("malloc");
     if (len > 0 && s) memcpy(l->data, s, len);
@@ -704,6 +713,59 @@ static void line_delete_range(Line *l, size_t at, size_t count) {
     if (at + count > l->len) count = l->len - at;
     memmove(l->data + at, l->data + at + count, l->len - (at + count) + 1);
     l->len -= count;
+}
+
+static void undo_state_free(UndoState *st);
+
+static void buffer_free(Buffer *b) {
+    if (!b) return;
+    for (size_t i = 0; i < b->num_lines; i++) free(b->lines[i].data);
+    free(b->lines);
+    free(b->filename);
+    free(b->git_marks);
+    free(b->marks);
+    for (size_t i = 0; i < b->undo_top; i++) undo_state_free(&b->undo_stack[i]);
+    for (size_t i = 0; i < b->redo_top; i++) undo_state_free(&b->redo_stack[i]);
+    free(b);
+}
+
+static void win_tree_free(WinNode *n) {
+    if (!n) return;
+    if (n->type != SPLIT_LEAF) {
+        win_tree_free(n->first);
+        win_tree_free(n->second);
+    }
+    free(n);
+}
+
+static bool win_node_uses_buf(const WinNode *n, const Buffer *b) {
+    if (!n) return false;
+    if (n->type == SPLIT_LEAF) return n->buf == b;
+    return win_node_uses_buf(n->first, b) || win_node_uses_buf(n->second, b);
+}
+
+static void gc_unused_buffers(void) {
+    size_t i = 0;
+    while (i < E.num_buffers) {
+        Buffer *b = E.buffers[i];
+        bool used = false;
+        for (int t = 0; t < E.num_tabs; t++) {
+            WinNode *r = (t == E.cur_tab) ? E.root : E.tabs[t].root;
+            if (win_node_uses_buf(r, b)) {
+                used = true;
+                break;
+            }
+        }
+        if (!used && !b->dirty) {
+            buffer_free(b);
+            for (size_t j = i; j + 1 < E.num_buffers; j++) {
+                E.buffers[j] = E.buffers[j + 1];
+            }
+            E.num_buffers--;
+        } else {
+            i++;
+        }
+    }
 }
 
 static Buffer *buffer_create(void) {
@@ -747,12 +809,28 @@ static void buffer_delete_line(Buffer *b, size_t at) {
 }
 
 static void undo_state_free(UndoState *st) {
-    for (size_t i = 0; i < st->num_lines; i++) {
-        free(st->lines[i].data);
-    }
+    free(st->blob);
     free(st->lines);
+    st->blob = NULL;
+    st->blob_len = 0;
     st->lines = NULL;
     st->num_lines = 0;
+}
+
+static size_t undo_state_bytes(const UndoState *st) {
+    return sizeof(UndoState) + st->blob_len + st->num_lines * sizeof(UndoLine);
+}
+
+static void undo_enforce_budget(Buffer *b) {
+    size_t total = 0;
+    for (size_t i = 0; i < b->undo_top; i++) total += undo_state_bytes(&b->undo_stack[i]);
+    for (size_t i = 0; i < b->redo_top; i++) total += undo_state_bytes(&b->redo_stack[i]);
+    while (total > MAX_UNDO_BYTES && b->undo_top > 1) {
+        total -= undo_state_bytes(&b->undo_stack[0]);
+        undo_state_free(&b->undo_stack[0]);
+        memmove(&b->undo_stack[0], &b->undo_stack[1], (b->undo_top - 1) * sizeof(UndoState));
+        b->undo_top--;
+    }
 }
 
 static void undo_clear_redo(Buffer *b) {
@@ -764,10 +842,23 @@ static void undo_clear_redo(Buffer *b) {
 
 static void undo_capture(const Buffer *b, size_t row, size_t col, UndoState *out) {
     out->num_lines = b->num_lines;
-    out->lines = malloc(b->num_lines * sizeof(Line));
+    out->lines = malloc(b->num_lines * sizeof(UndoLine));
     if (!out->lines) die("malloc");
+    size_t total = 0;
     for (size_t i = 0; i < b->num_lines; i++) {
-        line_init(&out->lines[i], b->lines[i].data, b->lines[i].len);
+        total += b->lines[i].len + 1;
+    }
+    out->blob_len = total;
+    out->blob = malloc(total ? total : 1);
+    if (!out->blob) die("malloc");
+    size_t off = 0;
+    for (size_t i = 0; i < b->num_lines; i++) {
+        size_t len = b->lines[i].len;
+        out->lines[i].off = off;
+        out->lines[i].len = len;
+        if (len > 0) memcpy(out->blob + off, b->lines[i].data, len);
+        out->blob[off + len] = '\0';
+        off += len + 1;
     }
     out->row = row;
     out->col = col;
@@ -775,8 +866,11 @@ static void undo_capture(const Buffer *b, size_t row, size_t col, UndoState *out
 }
 
 static void undo_restore(Buffer *b, WinNode *w, const UndoState *st) {
-    for (size_t i = 0; i < b->num_lines; i++) {
+    for (size_t i = st->num_lines; i < b->num_lines; i++) {
         free(b->lines[i].data);
+        b->lines[i].data = NULL;
+        b->lines[i].len = 0;
+        b->lines[i].cap = 0;
     }
     if (st->num_lines > b->cap_lines) {
         b->cap_lines = st->num_lines + 16;
@@ -784,7 +878,16 @@ static void undo_restore(Buffer *b, WinNode *w, const UndoState *st) {
         if (!b->lines) die("realloc");
     }
     for (size_t i = 0; i < st->num_lines; i++) {
-        line_init(&b->lines[i], st->lines[i].data, st->lines[i].len);
+        const char *src_s = st->blob + st->lines[i].off;
+        size_t len = st->lines[i].len;
+        if (i < b->num_lines && b->lines[i].data && b->lines[i].cap >= len + 1) {
+            if (len > 0) memcpy(b->lines[i].data, src_s, len);
+            b->lines[i].data[len] = '\0';
+            b->lines[i].len = len;
+        } else {
+            if (i < b->num_lines) free(b->lines[i].data);
+            line_init(&b->lines[i], src_s, len);
+        }
     }
     b->num_lines = st->num_lines;
     b->dirty = st->dirty;
@@ -802,6 +905,7 @@ static void buffer_push_undo(Buffer *b, size_t row, size_t col) {
         b->undo_top--;
     }
     undo_capture(b, row, col, &b->undo_stack[b->undo_top++]);
+    undo_enforce_budget(b);
 }
 
 static void buffer_undo(WinNode *w) {
@@ -836,6 +940,20 @@ static void buffer_redo(WinNode *w) {
     UndoState st = b->redo_stack[--b->redo_top];
     undo_restore(b, w, &st);
     undo_state_free(&st);
+}
+
+static uint64_t hash_undo_state(const UndoState *st) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < st->num_lines; i++) {
+        const char *s = st->blob + st->lines[i].off;
+        for (size_t j = 0; j < st->lines[i].len; j++) {
+            h ^= (unsigned char)s[j];
+            h *= 1099511628211ULL;
+        }
+        h ^= '\n';
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 static uint64_t hash_lines(const Line *lines, size_t num_lines) {
@@ -1010,7 +1128,7 @@ static bool undo_write_state(FILE *fp, const UndoState *st) {
     for (size_t i = 0; i < st->num_lines; i++) {
         uint32_t len = (uint32_t)st->lines[i].len;
         if (fwrite(&len, sizeof(len), 1, fp) != 1) return false;
-        if (len > 0 && fwrite(st->lines[i].data, 1, len, fp) != len) return false;
+        if (len > 0 && fwrite(st->blob + st->lines[i].off, 1, len, fp) != len) return false;
     }
     return true;
 }
@@ -1027,30 +1145,50 @@ static bool undo_read_state(FILE *fp, UndoState *st, uint64_t disk_hash) {
         return false;
     }
     if (nl == 0 || nl > 10000000U) return false;
-    st->lines = malloc((size_t)nl * sizeof(Line));
+    st->lines = calloc((size_t)nl, sizeof(UndoLine));
     if (!st->lines) return false;
     st->num_lines = nl;
-    for (uint32_t i = 0; i < nl; i++) {
-        st->lines[i].data = NULL;
-        st->lines[i].len = 0;
-        st->lines[i].cap = 0;
+    size_t blob_cap = (size_t)nl * 32;
+    st->blob = malloc(blob_cap);
+    if (!st->blob) {
+        undo_state_free(st);
+        return false;
     }
+    size_t off = 0;
     for (uint32_t i = 0; i < nl; i++) {
         uint32_t len = 0;
         if (fread(&len, sizeof(len), 1, fp) != 1 || len > 100000000U) {
             undo_state_free(st);
             return false;
         }
-        line_init(&st->lines[i], "", len);
-        if (len > 0 && fread(st->lines[i].data, 1, len, fp) != len) {
+        if (off + (size_t)len + 1 > blob_cap) {
+            size_t nc = blob_cap * 2;
+            while (nc < off + (size_t)len + 1) nc *= 2;
+            char *nb = realloc(st->blob, nc);
+            if (!nb) {
+                undo_state_free(st);
+                return false;
+            }
+            st->blob = nb;
+            blob_cap = nc;
+        }
+        st->lines[i].off = off;
+        st->lines[i].len = len;
+        if (len > 0 && fread(st->blob + off, 1, len, fp) != len) {
             undo_state_free(st);
             return false;
         }
-        st->lines[i].data[len] = '\0';
+        st->blob[off + len] = '\0';
+        off += (size_t)len + 1;
+    }
+    st->blob_len = off;
+    if (off > 0 && off < blob_cap) {
+        char *shrunk = realloc(st->blob, off);
+        if (shrunk) st->blob = shrunk;
     }
     st->row = (size_t)r;
     st->col = (size_t)c;
-    st->dirty = (hash_lines(st->lines, st->num_lines) != disk_hash);
+    st->dirty = (hash_undo_state(st) != disk_hash);
     return true;
 }
 
@@ -1633,6 +1771,7 @@ static void win_close_current(bool force) {
             if (E.cur_tab >= E.num_tabs) E.cur_tab = E.num_tabs - 1;
             E.root = E.tabs[E.cur_tab].root;
             E.cur_win = E.tabs[E.cur_tab].cur_win;
+            gc_unused_buffers();
             if (E.cur_win && E.cur_win->buf) lsp_ensure_for_buffer(E.cur_win->buf);
             return;
         }
@@ -3521,6 +3660,7 @@ static void open_file_in_current_win(const char *raw_path) {
     E.cur_win->row_off = 0;
     E.cur_win->col_off = 0;
     E.cur_win->sub_row_off = 0;
+    gc_unused_buffers();
     lsp_ensure_for_buffer(found);
 }
 
@@ -6571,15 +6711,23 @@ static void tree_scan_dir(const char *dir_path, int depth) {
         }
         TreeEntry *te = &local[lcount];
         memset(te, 0, sizeof(*te));
-        snprintf(te->name, sizeof(te->name), "%s", de->d_name);
-        if (strcmp(dir_path, "/") == 0) snprintf(te->path, sizeof(te->path), "/%s", de->d_name);
-        else snprintf(te->path, sizeof(te->path), "%s/%s", dir_path, de->d_name);
+        te->name = strdup(de->d_name);
+        if (!te->name) die("strdup");
+        char full[PATH_MAX];
+        if (strcmp(dir_path, "/") == 0) snprintf(full, sizeof(full), "/%s", de->d_name);
+        else snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+        te->path = strdup(full);
+        if (!te->path) die("strdup");
         te->depth = depth;
         struct stat lst, st;
         if (lstat(te->path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
             te->is_link = true;
-            ssize_t rlen = readlink(te->path, te->link_target, sizeof(te->link_target) - 1);
-            if (rlen > 0) te->link_target[rlen] = '\0';
+            char lt[128];
+            ssize_t rlen = readlink(te->path, lt, sizeof(lt) - 1);
+            if (rlen > 0) {
+                lt[rlen] = '\0';
+                te->link_target = strdup(lt);
+            }
             if (stat(te->path, &st) == 0 && S_ISDIR(st.st_mode)) te->is_dir = true;
         } else if (stat(te->path, &st) == 0 && S_ISDIR(st.st_mode)) {
             te->is_dir = true;
@@ -6598,8 +6746,17 @@ static void tree_scan_dir(const char *dir_path, int depth) {
     free(local);
 }
 
-static void tree_rebuild(void) {
+static void tree_clear_items(void) {
+    for (size_t i = 0; i < E.tree_count; i++) {
+        free(E.tree_items[i].name);
+        free(E.tree_items[i].path);
+        free(E.tree_items[i].link_target);
+    }
     E.tree_count = 0;
+}
+
+static void tree_rebuild(void) {
+    tree_clear_items();
     if (!E.tree_root[0]) {
         char fdir[PATH_MAX] = {0};
         if (E.cur_win && E.cur_win->buf->filename) {
@@ -6655,10 +6812,15 @@ static void tree_close_reset(void) {
     E.tree_focused = false;
     E.tree_sel = 0;
     E.tree_off = 0;
+    tree_clear_items();
+    free(E.tree_items);
+    E.tree_items = NULL;
+    E.tree_cap = 0;
     for (size_t i = 0; i < E.tree_exp_count; i++) free(E.tree_expanded[i]);
     free(E.tree_expanded);
     E.tree_expanded = NULL;
     E.tree_exp_count = 0;
+    E.tree_exp_cap = 0;
     E.tree_root[0] = '\0';
 }
 
@@ -6992,7 +7154,8 @@ static void editor_refresh_screen(void) {
     if (ed_h < 2) ed_h = 2;
     win_compute_layout(E.root, tab_h, ed_left, ed_h, ed_cols);
 
-    ABuf ab = {0};
+    E_render_ab.len = 0;
+    ABuf ab = E_render_ab;
     ab_append(&ab, "\x1b[?25l", 6);
     tree_render(&ab);
     render_tabline(&ab, ed_left, ed_cols);
@@ -7076,8 +7239,15 @@ static void editor_refresh_screen(void) {
     }
 
     ab_append(&ab, "\x1b[?25h", 6);
-    write(STDOUT_FILENO, ab.buf, ab.len);
-    free(ab.buf);
+    ssize_t wr = write(STDOUT_FILENO, ab.buf, ab.len);
+    (void)wr;
+    if (ab.cap > 1024 * 1024) {
+        free(ab.buf);
+        ab.buf = NULL;
+        ab.cap = 0;
+    }
+    ab.len = 0;
+    E_render_ab = ab;
 }
 
 static void enter_command_mode(EditorMode mode) {
@@ -9111,6 +9281,29 @@ int main(int argc, char **argv) {
     }
     lsp_stop();
     term_close();
+    tree_close_reset();
+    free(E.fm_items);
+    E.fm_items = NULL;
+    for (size_t i = 0; i < E.cmd_out_count; i++) free(E.cmd_out_lines[i]);
+    free(E.cmd_out_lines);
+    E.cmd_out_lines = NULL;
+    free(E.yank_buf);
+    free(E.lsp_rx);
+    free(E_render_ab.buf);
+    E_render_ab.buf = NULL;
+    E_render_ab.cap = 0;
+    for (int t = 0; t < E.num_tabs; t++) {
+        WinNode *r = (t == E.cur_tab) ? E.root : E.tabs[t].root;
+        win_tree_free(r);
+        E.tabs[t].root = NULL;
+        E.tabs[t].cur_win = NULL;
+    }
+    E.root = NULL;
+    E.cur_win = NULL;
+    for (size_t i = 0; i < E.num_buffers; i++) buffer_free(E.buffers[i]);
+    free(E.buffers);
+    E.buffers = NULL;
+    E.num_buffers = 0;
 
     disable_raw_mode();
     return 0;
