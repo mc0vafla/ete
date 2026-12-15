@@ -7622,20 +7622,39 @@ static void handle_mouse_event(void) {
     }
 }
 
-static char autopair_close_for(char open_ch) {
+static bool line_has_include_prefix(const Line *l) {
+    size_t i = 0;
+    while (i < l->len && (l->data[i] == ' ' || l->data[i] == '\t')) i++;
+    return (l->len - i >= 8 && strncmp(l->data + i, "#include", 8) == 0 &&
+            (l->len - i == 8 || isspace((unsigned char)l->data[i + 8]) || l->data[i + 8] == '<'));
+}
+
+static bool line_is_include_directive(const Line *l, size_t col) {
+    size_t i = 0;
+    while (i < col && (l->data[i] == ' ' || l->data[i] == '\t')) i++;
+    if (col - i < 8 || strncmp(l->data + i, "#include", 8) != 0) return false;
+    i += 8;
+    if (i == col) return true;
+    if (l->data[i] != ' ' && l->data[i] != '\t') return false;
+    while (i < col && (l->data[i] == ' ' || l->data[i] == '\t')) i++;
+    return i == col;
+}
+
+static char autopair_close_for(const Line *l, size_t col, char open_ch) {
     switch (open_ch) {
         case '(': return ')';
         case '[': return ']';
         case '{': return '}';
-        case '<': return '>';
+        case '<': return line_is_include_directive(l, col) ? '>' : 0;
         case '"': return '"';
         case '\'': return '\'';
         default: return 0;
     }
 }
 
-static bool is_closing_pair_char(char ch) {
-    return ch == ')' || ch == ']' || ch == '}' || ch == '>' || ch == '"' || ch == '\'';
+static bool is_closing_pair_char(const Line *l, char ch) {
+    if (ch == '>') return line_has_include_prefix(l);
+    return ch == ')' || ch == ']' || ch == '}' || ch == '"' || ch == '\'';
 }
 
 static void process_insert_key(int key) {
@@ -7780,7 +7799,7 @@ static void process_insert_key(int key) {
             if (key >= 32 && key < 256 && key != 127) {
                 Line *l = &w->buf->lines[w->row];
                 char ch = (char)key;
-                if (is_closing_pair_char(ch) && w->col < l->len && l->data[w->col] == ch) {
+                if (is_closing_pair_char(l, ch) && w->col < l->len && l->data[w->col] == ch) {
                     w->col++;
                     w->pref_col = w->col;
                     E.comp_open = false;
@@ -7807,7 +7826,10 @@ static void process_insert_key(int key) {
                             w->pref_col = w->col;
                         }
                     }
-                    char close_ch = autopair_close_for(ch);
+                    char close_ch = autopair_close_for(l, w->col, ch);
+                    if (close_ch && w->col < l->len && !isspace((unsigned char)l->data[w->col])) {
+                        close_ch = 0;
+                    }
                     if (close_ch) {
                         char pair[2] = {ch, close_ch};
                         line_insert_bytes(l, w->col, pair, 2);
