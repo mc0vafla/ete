@@ -7711,13 +7711,6 @@ static void handle_mouse_event(void) {
     }
 }
 
-static bool line_has_include_prefix(const Line *l) {
-    size_t i = 0;
-    while (i < l->len && (l->data[i] == ' ' || l->data[i] == '\t')) i++;
-    return (l->len - i >= 8 && strncmp(l->data + i, "#include", 8) == 0 &&
-            (l->len - i == 8 || isspace((unsigned char)l->data[i + 8]) || l->data[i + 8] == '<'));
-}
-
 static bool line_is_include_directive(const Line *l, size_t col) {
     size_t i = 0;
     while (i < col && (l->data[i] == ' ' || l->data[i] == '\t')) i++;
@@ -7741,10 +7734,6 @@ static char autopair_close_for(const Line *l, size_t col, char open_ch) {
     }
 }
 
-static bool is_closing_pair_char(const Line *l, char ch) {
-    if (ch == '>') return line_has_include_prefix(l);
-    return ch == ')' || ch == ']' || ch == '}' || ch == '"' || ch == '\'';
-}
 
 static void process_insert_key(int key) {
     WinNode *w = E.cur_win;
@@ -7888,49 +7877,43 @@ static void process_insert_key(int key) {
             if (key >= 32 && key < 256 && key != 127) {
                 Line *l = &w->buf->lines[w->row];
                 char ch = (char)key;
-                if (is_closing_pair_char(l, ch) && w->col < l->len && l->data[w->col] == ch) {
+                if (ch == '}' && w->col > 0) {
+                    bool only_ws = true;
+                    for (size_t k = 0; k < w->col; k++) {
+                        if (l->data[k] != ' ' && l->data[k] != '\t') { only_ws = false; break; }
+                    }
+                    if (only_ws) {
+                        if (l->data[w->col - 1] == '\t') {
+                            line_delete_range(l, w->col - 1, 1);
+                            w->col--;
+                        } else if (w->col >= TAB_WIDTH) {
+                            bool four_sp = true;
+                            for (size_t k = w->col - TAB_WIDTH; k < w->col; k++) {
+                                if (l->data[k] != ' ') { four_sp = false; break; }
+                            }
+                            if (four_sp) {
+                                line_delete_range(l, w->col - TAB_WIDTH, TAB_WIDTH);
+                                w->col -= TAB_WIDTH;
+                            }
+                        }
+                        w->pref_col = w->col;
+                    }
+                }
+                char close_ch = autopair_close_for(l, w->col, ch);
+                if (close_ch && w->col < l->len && !isspace((unsigned char)l->data[w->col])) {
+                    close_ch = 0;
+                }
+                if (close_ch) {
+                    char pair[2] = {ch, close_ch};
+                    line_insert_bytes(l, w->col, pair, 2);
                     w->col++;
                     w->pref_col = w->col;
+                    w->buf->dirty = true;
+                    w->buf->edit_seq++;
                     E.comp_open = false;
                 } else {
-                    if (ch == '}' && w->col > 0) {
-                        bool only_ws = true;
-                        for (size_t k = 0; k < w->col; k++) {
-                            if (l->data[k] != ' ' && l->data[k] != '\t') { only_ws = false; break; }
-                        }
-                        if (only_ws) {
-                            if (l->data[w->col - 1] == '\t') {
-                                line_delete_range(l, w->col - 1, 1);
-                                w->col--;
-                            } else if (w->col >= TAB_WIDTH) {
-                                bool four_sp = true;
-                                for (size_t k = w->col - TAB_WIDTH; k < w->col; k++) {
-                                    if (l->data[k] != ' ') { four_sp = false; break; }
-                                }
-                                if (four_sp) {
-                                    line_delete_range(l, w->col - TAB_WIDTH, TAB_WIDTH);
-                                    w->col -= TAB_WIDTH;
-                                }
-                            }
-                            w->pref_col = w->col;
-                        }
-                    }
-                    char close_ch = autopair_close_for(l, w->col, ch);
-                    if (close_ch && w->col < l->len && !isspace((unsigned char)l->data[w->col])) {
-                        close_ch = 0;
-                    }
-                    if (close_ch) {
-                        char pair[2] = {ch, close_ch};
-                        line_insert_bytes(l, w->col, pair, 2);
-                        w->col++;
-                        w->pref_col = w->col;
-                        w->buf->dirty = true;
-                        w->buf->edit_seq++;
-                        E.comp_open = false;
-                    } else {
-                        insert_char_at_cursor(key);
-                        comp_update_path_insert();
-                    }
+                    insert_char_at_cursor(key);
+                    comp_update_path_insert();
                 }
             }
             break;
