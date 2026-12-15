@@ -2638,6 +2638,94 @@ static void visual_yank_selection(void) {
     clamp_cursor(w, MODE_NORMAL);
 }
 
+static bool toggle_case_at(Line *l, size_t *idx) {
+    size_t i = *idx;
+    if (i >= l->len) return false;
+    unsigned char c0 = (unsigned char)l->data[i];
+    bool changed = false;
+    if (c0 < 0x80) {
+        if (c0 >= 'a' && c0 <= 'z') {
+            l->data[i] = (char)(c0 - 32);
+            changed = true;
+        } else if (c0 >= 'A' && c0 <= 'Z') {
+            l->data[i] = (char)(c0 + 32);
+            changed = true;
+        }
+        *idx = i + 1;
+        return changed;
+    }
+    if (i + 1 < l->len) {
+        unsigned char c1 = (unsigned char)l->data[i + 1];
+        if (c0 == 0xD0 && c1 >= 0x90 && c1 <= 0x9F) {
+            l->data[i + 1] = (char)(c1 ^ 0x20);
+            changed = true;
+        } else if (c0 == 0xD0 && c1 >= 0xB0 && c1 <= 0xBF) {
+            l->data[i + 1] = (char)(c1 ^ 0x20);
+            changed = true;
+        } else if (c0 == 0xD0 && c1 >= 0xA0 && c1 <= 0xAF) {
+            l->data[i] = (char)0xD1;
+            l->data[i + 1] = (char)(c1 - 0x20);
+            changed = true;
+        } else if (c0 == 0xD1 && c1 >= 0x80 && c1 <= 0x8F) {
+            l->data[i] = (char)0xD0;
+            l->data[i + 1] = (char)(c1 + 0x20);
+            changed = true;
+        } else if (c0 == 0xD0 && c1 == 0x81) {
+            l->data[i] = (char)0xD1;
+            l->data[i + 1] = (char)0x91;
+            changed = true;
+        } else if (c0 == 0xD1 && c1 == 0x91) {
+            l->data[i] = (char)0xD0;
+            l->data[i + 1] = (char)0x81;
+            changed = true;
+        }
+    }
+    *idx = utf8_next(l->data, l->len, i);
+    return changed;
+}
+
+static void visual_toggle_case(void) {
+    WinNode *w = E.cur_win;
+    Buffer *b = w->buf;
+    bool any = false;
+    if (E.mode == MODE_VISUAL_LINE) {
+        size_t sr, er;
+        visual_line_bounds(&sr, &er);
+        for (size_t r = sr; r <= er; r++) {
+            size_t c = 0;
+            while (c < b->lines[r].len) {
+                if (toggle_case_at(&b->lines[r], &c)) any = true;
+            }
+        }
+        w->row = sr;
+        w->col = 0;
+        w->pref_col = 0;
+    } else if (E.mode == MODE_VISUAL) {
+        size_t sr, sc, er, ec;
+        visual_char_bounds(&sr, &sc, &er, &ec);
+        for (size_t r = sr; r <= er; r++) {
+            Line *l = &b->lines[r];
+            if (l->len == 0) continue;
+            size_t start_c = (r == sr) ? sc : 0;
+            size_t end_c = (r == er) ? ec : (l->len - 1);
+            size_t c = start_c;
+            while (c < l->len && c <= end_c) {
+                if (toggle_case_at(l, &c)) any = true;
+            }
+        }
+        w->row = sr;
+        w->col = sc;
+        w->pref_col = sc;
+    }
+    if (any) {
+        b->dirty = true;
+        b->edit_seq++;
+        lsp_did_change(b);
+    }
+    E.mode = MODE_NORMAL;
+    clamp_cursor(w, MODE_NORMAL);
+}
+
 static void visual_delete_selection(void) {
     WinNode *w = E.cur_win;
     if (E.mode == MODE_VISUAL_LINE) {
@@ -5834,6 +5922,7 @@ static const char *const help_lines[] = {
     "  Ctrl+O                  Insert empty line below (stay in Normal)",
     "  s / S                   Substitute char / line",
     "  x                       Delete char under cursor or empty line",
+    "  z                       Toggle case (char in Normal, selection in Visual)",
     "  dd / dw / d$ / c / y    Delete / change / yank (with motion)",
     "  D                       Delete line contents (keep empty line)",
     "  yy / Y                  Yank line(s)",
@@ -8479,6 +8568,12 @@ static void process_normal_or_visual_key(int key) {
             visual_yank_selection();
             return;
         }
+        if (key == 'z') {
+            clear_pending();
+            buffer_push_undo(b, w->row, w->col);
+            visual_toggle_case();
+            return;
+        }
         if (key == 'p' || key == 'P') {
             clear_pending();
             visual_paste_replace(eff_count);
@@ -8854,6 +8949,27 @@ static void process_normal_or_visual_key(int key) {
             w->pref_col = 0;
             b->dirty = true; b->edit_seq++;
             E.mode = MODE_INSERT;
+            clear_pending();
+            break;
+        }
+        case 'z': {
+            Line *l = &b->lines[w->row];
+            if (l->len > 0 && w->col < l->len) {
+                buffer_push_undo(b, w->row, w->col);
+                size_t pos = w->col;
+                bool any = false;
+                for (int i = 0; i < eff_count && pos < l->len; i++) {
+                    if (toggle_case_at(l, &pos)) any = true;
+                }
+                if (any) {
+                    b->dirty = true;
+                    b->edit_seq++;
+                    lsp_did_change(b);
+                }
+                w->col = pos;
+                w->pref_col = w->col;
+                clamp_cursor(w, MODE_NORMAL);
+            }
             clear_pending();
             break;
         }
