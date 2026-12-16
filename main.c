@@ -50,6 +50,7 @@ enum {
     KEY_CTRL_Q = 17,
     KEY_CTRL_R = 18,
     KEY_CTRL_T = 20,
+    KEY_CTRL_U = 21,
     KEY_CTRL_V = 22,
     KEY_CTRL_W = 23,
     KEY_CTRL_X = 24,
@@ -73,6 +74,205 @@ enum {
     KEY_MOUSE,
     KEY_UNICODE_BASE = 0x100000
 };
+
+/* ==================== KEYBINDINGS ==================== */
+
+/* Global / Panels / Clipboard */
+#define BIND_PASTE_CLIPBOARD     KEY_CTRL_X
+#define BIND_COPY_FILE           KEY_CTRL_C
+#define BIND_FORCE_QUIT          KEY_CTRL_Q
+#define BIND_MARKS_MENU          KEY_CTRL_U
+#define BIND_TERM_TOGGLE         KEY_CTRL_D
+#define BIND_TREE_TOGGLE         KEY_CTRL_N
+#define BIND_PANEL_SHRINK        KEY_ALT_H
+#define BIND_PANEL_GROW          KEY_ALT_L
+#define BIND_FILE_MANAGER        'm'
+#define BIND_MAN_WORD            'K'
+#define BIND_MARK_ADD            '.'
+
+/* Navigation (Normal / Visual) */
+#define BIND_MOVE_LEFT           'h'
+#define BIND_MOVE_DOWN           'j'
+#define BIND_MOVE_UP             'k'
+#define BIND_MOVE_RIGHT          'l'
+#define BIND_WORD_BACK_ARROW     KEY_CTRL_ARROW_LEFT
+#define BIND_WORD_FWD_ARROW      KEY_CTRL_ARROW_RIGHT
+#define BIND_WORD_FWD            'w'
+#define BIND_BIGWORD_FWD         'W'
+#define BIND_WORD_END            'e'
+#define BIND_BIGWORD_END         'E'
+#define BIND_BIGWORD_END_ALT     KEY_CTRL_L
+#define BIND_WORD_BACK           'b'
+#define BIND_BIGWORD_BACK        'B'
+#define BIND_BIGWORD_BACK_ALT    KEY_CTRL_H
+#define BIND_LINE_START          '0'
+#define BIND_LINE_START_TAB      KEY_TAB
+#define BIND_FIRST_NONBLANK      '^'
+#define BIND_FIRST_NONBLANK_ALT  'q'
+#define BIND_LINE_END            '$'
+#define BIND_LINE_END_ALT        KEY_CTRL_A
+#define BIND_GOTO_EOF            'G'
+#define BIND_PREFIX_G            'g'
+#define BIND_SCREEN_TOP          'H'
+#define BIND_SCREEN_MID          'M'
+#define BIND_SCREEN_BOT          'L'
+#define BIND_PAGE_UP             KEY_CTRL_B
+#define BIND_PAGE_DOWN           KEY_CTRL_F
+#define BIND_SCROLL_DOWN         KEY_CTRL_J
+#define BIND_SCROLL_UP           KEY_CTRL_K
+#define BIND_PARA_NEXT           '}'
+#define BIND_PARA_PREV           '{'
+#define BIND_FIND_CHAR_FWD       'f'
+#define BIND_FIND_CHAR_BWD       'F'
+#define BIND_SECTION_PREV        '['
+#define BIND_SECTION_NEXT        ']'
+
+/* Modes & Editing (Normal / Visual) */
+#define BIND_MODE_NORMAL         KEY_ESC
+#define BIND_MODE_INSERT         'i'
+#define BIND_MODE_INSERT_BOL     'I'
+#define BIND_MODE_APPEND         'a'
+#define BIND_MODE_APPEND_EOL     'A'
+#define BIND_OPEN_BELOW          'o'
+#define BIND_OPEN_ABOVE          'O'
+#define BIND_OPEN_BELOW_NORMAL   KEY_CTRL_O
+#define BIND_OPEN_ABOVE_NORMAL   KEY_CTRL_SHIFT_O
+#define BIND_MODE_VISUAL         'v'
+#define BIND_MODE_VISUAL_LINE    'V'
+#define BIND_MODE_VISUAL_BLOCK   KEY_CTRL_V
+#define BIND_SUB_CHAR            's'
+#define BIND_SUB_LINE            'S'
+#define BIND_TOGGLE_CASE         'z'
+#define BIND_DEL_CHAR            'x'
+#define BIND_DEL_LINE_CONTENT    'D'
+#define BIND_OP_DELETE           'd'
+#define BIND_OP_YANK             'y'
+#define BIND_OP_CHANGE           'c'
+#define BIND_YANK_LINE           'Y'
+#define BIND_PASTE_AFTER         'p'
+#define BIND_PASTE_BEFORE        'P'
+#define BIND_DEL_WORD_BACK       KEY_CTRL_W
+#define BIND_DEL_WORD_FWD        KEY_CTRL_E
+#define BIND_INDENT              '>'
+#define BIND_UNINDENT            '<'
+#define BIND_UNDO                'u'
+#define BIND_UNDO_ALT            KEY_CTRL_Z
+#define BIND_REDO                KEY_CTRL_R
+#define BIND_CMD_MODE            ':'
+#define BIND_CMD_MODE_ALT        ';'
+#define BIND_SEARCH_MODE         '/'
+#define BIND_SEARCH_NEXT         'n'
+#define BIND_SEARCH_PREV         'N'
+#define BIND_LEADER              ' '
+
+/* Leader (Space) Sub-binds */
+#define BIND_SPC_TAB_OR_HELP     'c'
+#define BIND_SPC_HELP_SECOND     'h'
+#define BIND_SPC_TAB_NEXT        'n'
+#define BIND_SPC_TAB_PREV        'p'
+#define BIND_SPC_WIN_CLOSE       'x'
+#define BIND_SPC_SPLIT_V         'i'
+#define BIND_SPC_SPLIT_H         'u'
+#define BIND_SPC_WIN_LEFT        'h'
+#define BIND_SPC_WIN_DOWN        'j'
+#define BIND_SPC_WIN_UP          'k'
+#define BIND_SPC_WIN_RIGHT       'l'
+
+/* 'g' Prefix Sub-binds */
+#define BIND_G_TOP               'g'
+#define BIND_G_RESELECT_VIS      'v'
+#define BIND_G_COMMENT           'c'
+
+/* Visual Mode Specific */
+#define BIND_VIS_MOVE_LINES_DOWN KEY_CTRL_J
+#define BIND_VIS_MOVE_LINES_UP   KEY_CTRL_K
+#define BIND_VIS_DEL             'd'
+#define BIND_VIS_DEL_ALT         'x'
+#define BIND_VIS_CHANGE          'c'
+#define BIND_VIS_SUB             's'
+#define BIND_VIS_YANK            'y'
+#define BIND_VIS_CASE            'z'
+#define BIND_VIS_PASTE           'p'
+#define BIND_VIS_PASTE_ALT       'P'
+
+/* Insert Mode Specific */
+#define BIND_INS_COMP_NEXT       KEY_CTRL_N
+#define BIND_INS_COMP_PREV       KEY_CTRL_P
+#define BIND_INS_LEFT            KEY_CTRL_H
+#define BIND_INS_DOWN            KEY_CTRL_J
+#define BIND_INS_UP              KEY_CTRL_K
+#define BIND_INS_RIGHT_OR_ACCEPT KEY_CTRL_L
+#define BIND_INS_DEL_WORD_BACK   KEY_CTRL_W
+#define BIND_INS_DEL_WORD_FWD    KEY_CTRL_E
+#define BIND_INS_UNDO            KEY_CTRL_Z
+#define BIND_INS_REDO            KEY_CTRL_R
+
+/* Command / Search Mode */
+#define BIND_CMD_CANCEL          KEY_ESC
+#define BIND_CMD_CANCEL_ALT      KEY_CTRL_C
+#define BIND_CMD_COMPLETE        KEY_TAB
+#define BIND_CMD_COMP_NEXT       KEY_CTRL_J
+#define BIND_CMD_COMP_PREV       KEY_CTRL_K
+#define BIND_CMD_COMP_ACCEPT     KEY_CTRL_L
+#define BIND_CMD_BS_ALT          KEY_CTRL_H
+#define BIND_CMD_DEL_WORD_BACK   KEY_CTRL_W
+
+/* File Tree */
+#define BIND_TREE_CLOSE          'q'
+#define BIND_TREE_SEARCH         '/'
+#define BIND_TREE_SEARCH_NEXT    'n'
+#define BIND_TREE_SEARCH_PREV    'N'
+#define BIND_TREE_REFRESH        'r'
+#define BIND_TREE_UP_DIR         '-'
+#define BIND_TREE_UP_DIR_ALT     'u'
+#define BIND_TREE_DOWN           'j'
+#define BIND_TREE_UP             'k'
+#define BIND_TREE_TOP            'g'
+#define BIND_TREE_BOT            'G'
+#define BIND_TREE_OPEN           'l'
+#define BIND_TREE_OPEN_ALT       'o'
+#define BIND_TREE_COLLAPSE       'h'
+
+/* File Manager */
+#define BIND_FM_CLOSE            'q'
+#define BIND_FM_DOWN             'j'
+#define BIND_FM_UP               'k'
+#define BIND_FM_TOP              'g'
+#define BIND_FM_BOT              'G'
+#define BIND_FM_PARENT           'h'
+#define BIND_FM_OPEN             'l'
+#define BIND_FM_SEARCH           '/'
+#define BIND_FM_SEARCH_NEXT      'n'
+#define BIND_FM_SEARCH_PREV      'N'
+#define BIND_FM_CMD              ':'
+#define BIND_FM_CMD_ALT          ';'
+#define BIND_FM_RM               'd'
+#define BIND_FM_MV               'r'
+#define BIND_FM_CP               'c'
+#define BIND_FM_TOUCH            'a'
+#define BIND_FM_MKDIR            '+'
+#define BIND_FM_MKDIR_ALT        'M'
+#define BIND_FM_CHMOD            'x'
+#define BIND_FM_SYMLINK          'L'
+#define BIND_FM_REFRESH          'R'
+#define BIND_FM_HIDDEN           '.'
+
+/* Modals (Marks / Help / Command Output) */
+#define BIND_MODAL_CLOSE         'q'
+#define BIND_MODAL_DOWN          'j'
+#define BIND_MODAL_UP            'k'
+#define BIND_MODAL_TOP           'g'
+#define BIND_MODAL_BOT           'G'
+#define BIND_HELP_SEARCH         '/'
+#define BIND_HELP_SEARCH_NEXT    'n'
+#define BIND_HELP_SEARCH_PREV    'N'
+#define BIND_HELP_HALF_DOWN      KEY_CTRL_D
+#define BIND_HELP_HALF_UP        KEY_CTRL_U
+#define BIND_MARKS_CLEAR         KEY_CTRL_X
+#define BIND_MARKS_JUMP          'l'
+#define BIND_MARKS_DEL           'h'
+
+/* ===================================================== */
 
 typedef enum {
     MODE_NORMAL = 0,
@@ -754,11 +954,11 @@ static int read_key(void) {
                 }
             } else {
                 switch (b2) {
-                    case 'A': return KEY_ARROW_UP;
+                    case BIND_MODE_APPEND_EOL: return KEY_ARROW_UP;
                     case 'B': return KEY_ARROW_DOWN;
                     case 'C': return KEY_ARROW_RIGHT;
                     case 'D': return KEY_ARROW_LEFT;
-                    case 'H': return KEY_HOME;
+                    case BIND_SCREEN_TOP: return KEY_HOME;
                     case 'F': return KEY_END;
                 }
             }
@@ -5475,7 +5675,7 @@ static void term_exec_csi(char final_ch) {
             }
             break;
         }
-        case 'P': {
+        case BIND_PASTE_BEFORE: {
             int cnt = p1;
             if (E.term_cx + cnt > E.term_cols) cnt = E.term_cols - E.term_cx;
             size_t row_off = (size_t)E.term_cy * (size_t)E.term_cols;
@@ -5525,7 +5725,7 @@ static void term_exec_csi(char final_ch) {
                 (void)r;
             }
             break;
-        case 'n':
+        case BIND_SEARCH_NEXT:
             if (E.term_fd >= 0) {
                 if (np >= 1 && p[0] == 6) {
                     char dsr[32];
@@ -6248,7 +6448,7 @@ static const char *const help_lines[] = {
     "  Ctrl+Left / Ctrl+Right  Jump by word",
     "  Ctrl+H / J / K / L      Move cursor",
     "  Ctrl+N / Ctrl+P         Manual completion menu",
-    "  Ctrl+T / Ctrl+Q         Marks menu / Force quit",
+    "  Ctrl+U / Ctrl+Q         Marks menu / Force quit",
     "",
     "=== VISUAL MODE (v / V / Ctrl+V) ===",
     "  v / V / Ctrl+V          Charwise / Linewise / Vertical Block Visual mode",
@@ -6268,7 +6468,7 @@ static const char *const help_lines[] = {
     "",
     "=== MARKS, TREE, TERMINAL & COMMANDS ===",
     "  .                       Add bookmark mark at cursor",
-    "  Ctrl+T                  Marks menu (l/Enter jump, h del, Ctrl+X clear)",
+    "  Ctrl+U                  Marks menu (l/Enter jump, h del, Ctrl+X clear)",
     "  Ctrl+N                  Toggle file tree (Normal mode only)",
     "  Ctrl+D                  Toggle right terminal (Normal mode only)",
     "  Alt+H / Alt+L           Resize side panel",
@@ -6772,19 +6972,19 @@ static void fm_process_key(int key) {
         return;
     }
 
-    if (key == KEY_ESC || key == 'q' || key == 'm') {
+    if (key == KEY_ESC || key == BIND_FM_CLOSE || key == BIND_FILE_MANAGER) {
         fm_close();
-    } else if (key == 'j' || key == KEY_ARROW_DOWN) {
+    } else if (key == BIND_FM_DOWN || key == KEY_ARROW_DOWN) {
         if (E.fm_sel + 1 < E.fm_count) E.fm_sel++;
-    } else if (key == 'k' || key == KEY_ARROW_UP) {
+    } else if (key == BIND_FM_UP || key == KEY_ARROW_UP) {
         if (E.fm_sel > 0) E.fm_sel--;
-    } else if (key == 'g' || key == KEY_HOME) {
+    } else if (key == BIND_FM_TOP || key == KEY_HOME) {
         E.fm_sel = 0;
-    } else if (key == 'G' || key == KEY_END) {
+    } else if (key == BIND_FM_BOT || key == KEY_END) {
         if (E.fm_count > 0) E.fm_sel = E.fm_count - 1;
-    } else if (key == 'h' || key == KEY_ARROW_LEFT || key == KEY_BACKSPACE || key == KEY_CTRL_H) {
+    } else if (key == BIND_FM_PARENT || key == KEY_ARROW_LEFT || key == KEY_BACKSPACE || key == KEY_CTRL_H) {
         fm_enter_dir("..");
-    } else if (key == KEY_ENTER || key == 'l' || key == KEY_ARROW_RIGHT) {
+    } else if (key == KEY_ENTER || key == BIND_FM_OPEN || key == KEY_ARROW_RIGHT) {
         if (E.fm_count > 0 && E.fm_sel < E.fm_count) {
             FMEntry *e = &E.fm_items[E.fm_sel];
             if (e->is_dir) {
@@ -6797,37 +6997,37 @@ static void fm_process_key(int key) {
                 open_file_in_current_win(full);
             }
         }
-    } else if (key == '/') {
+    } else if (key == BIND_FM_SEARCH) {
         E.fm_search_active = true;
         E.fm_qlen = 0;
         E.fm_query[0] = '\0';
         E.fm_msg[0] = '\0';
-    } else if (key == 'n') {
+    } else if (key == BIND_FM_SEARCH_NEXT) {
         if (E.fm_count > 0 && E.fm_query[0]) fm_find_match((E.fm_sel + 1) % E.fm_count, 1);
-    } else if (key == 'N') {
+    } else if (key == BIND_FM_SEARCH_PREV) {
         if (E.fm_count > 0 && E.fm_query[0]) fm_find_match((E.fm_sel + E.fm_count - 1) % E.fm_count, -1);
-    } else if (key == ':' || key == ';') {
+    } else if (key == BIND_FM_CMD || key == BIND_FM_CMD_ALT) {
         E.fm_cmd_active = true;
         E.fm_cmd_len = 0;
         E.fm_cmd[0] = '\0';
         E.fm_msg[0] = '\0';
-    } else if (key == 'd') {
+    } else if (key == BIND_FM_RM) {
         fm_prefill_cmd("rm -rf ", true);
-    } else if (key == 'r') {
+    } else if (key == BIND_FM_MV) {
         fm_prefill_cmd("mv ", true);
-    } else if (key == 'c') {
+    } else if (key == BIND_FM_CP) {
         fm_prefill_cmd("cp -r ", true);
-    } else if (key == 'a') {
+    } else if (key == BIND_FM_TOUCH) {
         fm_prefill_cmd("touch ", false);
-    } else if (key == '+' || key == 'M') {
+    } else if (key == BIND_FM_MKDIR || key == BIND_FM_MKDIR_ALT) {
         fm_prefill_cmd("mkdir -p ", false);
-    } else if (key == 'x') {
+    } else if (key == BIND_FM_CHMOD) {
         fm_prefill_cmd("chmod +x ", true);
-    } else if (key == 'L') {
+    } else if (key == BIND_FM_SYMLINK) {
         fm_prefill_cmd("ln -s ", true);
-    } else if (key == 'R') {
+    } else if (key == BIND_FM_REFRESH) {
         fm_rebuild();
-    } else if (key == '.') {
+    } else if (key == BIND_FM_HIDDEN) {
         E.fm_show_hidden = !E.fm_show_hidden;
         fm_rebuild();
     }
@@ -7455,7 +7655,7 @@ static void tree_process_key(int key) {
         handle_mouse_event();
         return;
     }
-    if (key == KEY_CTRL_X) {
+    if (key == BIND_PASTE_CLIPBOARD) {
         sync_yank_from_clipboard();
         if (E.yank_buf && E.yank_buf[0] && E.term_fd >= 0) {
             ssize_t r = write(E.term_fd, E.yank_buf, strlen(E.yank_buf));
@@ -7463,56 +7663,56 @@ static void tree_process_key(int key) {
         }
         return;
     }
-    if (key == KEY_CTRL_N || key == KEY_ESC || key == 'q') {
+    if (key == BIND_TREE_TOGGLE || key == KEY_ESC || key == BIND_TREE_CLOSE) {
         tree_close_reset();
         return;
     }
-    if (key == KEY_CTRL_D) {
+    if (key == BIND_TERM_TOGGLE) {
         term_toggle_right();
         return;
     }
-    if (key == KEY_ALT_H) {
+    if (key == BIND_PANEL_SHRINK) {
         resize_side_panel(-4);
         return;
     }
-    if (key == KEY_ALT_L) {
+    if (key == BIND_PANEL_GROW) {
         resize_side_panel(4);
         return;
     }
-    if (key == '/') {
+    if (key == BIND_TREE_SEARCH) {
         enter_command_mode(MODE_SEARCH);
         return;
     }
-    if (key == 'n') {
+    if (key == BIND_TREE_SEARCH_NEXT) {
         tree_perform_search(E.search_query, true);
         return;
     }
-    if (key == 'N') {
+    if (key == BIND_TREE_SEARCH_PREV) {
         tree_perform_search(E.search_query, false);
         return;
     }
-    if (key == 'r') {
+    if (key == BIND_TREE_REFRESH) {
         tree_rebuild();
         set_status(false, "Tree refreshed");
         return;
     }
-    if (key == '-' || key == KEY_BACKSPACE || key == 'u') {
+    if (key == BIND_TREE_UP_DIR || key == KEY_BACKSPACE || key == BIND_TREE_UP_DIR_ALT) {
         tree_go_up();
         return;
     }
     if (E.tree_count == 0) {
-        if (key == 'h' || key == KEY_ARROW_LEFT) tree_go_up();
+        if (key == BIND_TREE_COLLAPSE || key == KEY_ARROW_LEFT) tree_go_up();
         return;
     }
-    if (key == 'j' || key == KEY_ARROW_DOWN) {
+    if (key == BIND_TREE_DOWN || key == KEY_ARROW_DOWN) {
         if (E.tree_sel + 1 < E.tree_count) E.tree_sel++;
-    } else if (key == 'k' || key == KEY_ARROW_UP) {
+    } else if (key == BIND_TREE_UP || key == KEY_ARROW_UP) {
         if (E.tree_sel > 0) E.tree_sel--;
-    } else if (key == 'g') {
+    } else if (key == BIND_TREE_TOP) {
         E.tree_sel = 0;
-    } else if (key == 'G') {
+    } else if (key == BIND_TREE_BOT) {
         E.tree_sel = E.tree_count - 1;
-    } else if (key == KEY_ENTER || key == 'l' || key == 'o' || key == KEY_ARROW_RIGHT) {
+    } else if (key == KEY_ENTER || key == BIND_TREE_OPEN || key == BIND_TREE_OPEN_ALT || key == KEY_ARROW_RIGHT) {
         TreeEntry *e = &E.tree_items[E.tree_sel];
         if (e->is_dir) {
             tree_set_expanded(e->path, !e->is_expanded);
@@ -7520,7 +7720,7 @@ static void tree_process_key(int key) {
         } else {
             tree_open_file(e->path);
         }
-    } else if (key == 'h' || key == KEY_ARROW_LEFT) {
+    } else if (key == BIND_TREE_COLLAPSE || key == KEY_ARROW_LEFT) {
         TreeEntry *e = &E.tree_items[E.tree_sel];
         if (e->depth > 0) {
             int target_d = e->depth - 1;
@@ -7694,7 +7894,7 @@ static void restore_search_orig_pos(void) {
 }
 
 static void process_command_or_search_key(int key) {
-    if (key == KEY_ESC || key == KEY_CTRL_C) {
+    if (key == BIND_CMD_CANCEL || key == BIND_CMD_CANCEL_ALT) {
         E.comp_open = false;
         restore_search_orig_pos();
         E.mode = (E.prev_mode == MODE_VISUAL || E.prev_mode == MODE_VISUAL_LINE || E.prev_mode == MODE_VISUAL_BLOCK)
@@ -7704,7 +7904,7 @@ static void process_command_or_search_key(int key) {
         E.cmd_buf[0] = '\0';
         return;
     }
-    if (E.mode == MODE_COMMAND && key == KEY_TAB) {
+    if (E.mode == MODE_COMMAND && key == BIND_CMD_COMPLETE) {
         if (!E.comp_open) comp_update_path_cmd();
         if (E.comp_open && E.comp_count > 0) {
             int arg_off = cmd_get_path_arg_offset(E.cmd_buf);
@@ -7727,12 +7927,12 @@ static void process_command_or_search_key(int key) {
         }
         return;
     }
-    if (E.mode == MODE_COMMAND && E.comp_open && E.comp_count > 0 && (key == KEY_ARROW_DOWN || key == KEY_ARROW_UP || key == KEY_CTRL_J || key == KEY_CTRL_K)) {
-        if (key == KEY_ARROW_DOWN || key == KEY_CTRL_J) E.comp_sel = (E.comp_sel + 1) % E.comp_count;
+    if (E.mode == MODE_COMMAND && E.comp_open && E.comp_count > 0 && (key == KEY_ARROW_DOWN || key == KEY_ARROW_UP || key == BIND_CMD_COMP_NEXT || key == BIND_CMD_COMP_PREV)) {
+        if (key == KEY_ARROW_DOWN || key == BIND_CMD_COMP_NEXT) E.comp_sel = (E.comp_sel + 1) % E.comp_count;
         else E.comp_sel = (E.comp_sel + E.comp_count - 1) % E.comp_count;
         return;
     }
-    if (E.mode == MODE_COMMAND && key == KEY_CTRL_L) {
+    if (E.mode == MODE_COMMAND && key == BIND_CMD_COMP_ACCEPT) {
         if (E.comp_open && E.comp_count > 0) {
             int arg_off = cmd_get_path_arg_offset(E.cmd_buf);
             if (arg_off >= 0) {
@@ -7812,7 +8012,7 @@ static void process_command_or_search_key(int key) {
         }
         return;
     }
-    if (key == KEY_CTRL_W) {
+    if (key == BIND_CMD_DEL_WORD_BACK) {
         while (E.cmd_len > 0 && E.cmd_buf[E.cmd_len - 1] == ' ') E.cmd_len--;
         while (E.cmd_len > 0 && E.cmd_buf[E.cmd_len - 1] != ' ') E.cmd_len--;
         E.cmd_buf[E.cmd_len] = '\0';
@@ -8061,7 +8261,7 @@ static char autopair_close_for(const Line *l, size_t col, char open_ch) {
     switch (open_ch) {
         case '(': return ')';
         case '[': return ']';
-        case '{': return '}';
+        case BIND_PARA_PREV: return '}';
         case '<': return line_is_include_directive(l, col) ? '>' : 0;
         case '"': return '"';
         case '\'': return '\'';
@@ -8073,24 +8273,24 @@ static char autopair_close_for(const Line *l, size_t col, char open_ch) {
 static void process_insert_key(int key) {
     WinNode *w = E.cur_win;
     switch (key) {
-        case KEY_CTRL_N:
+        case BIND_INS_COMP_NEXT:
             if (E.comp_open && E.comp_count > 0) {
                 E.comp_sel = (E.comp_sel + 1) % E.comp_count;
             } else {
                 comp_update_ex(1);
             }
             break;
-        case KEY_CTRL_P:
+        case BIND_INS_COMP_PREV:
             if (E.comp_open && E.comp_count > 0) {
                 E.comp_sel = (E.comp_sel + E.comp_count - 1) % E.comp_count;
             } else {
                 comp_update_ex(1);
             }
             break;
-        case KEY_CTRL_C:
+        case BIND_COPY_FILE:
             yank_entire_file(w->buf);
             break;
-        case KEY_ESC:
+        case BIND_MODE_NORMAL:
             E.comp_open = false;
             if (E.vblock_insert_active) {
                 E.vblock_insert_active = false;
@@ -8124,32 +8324,32 @@ static void process_insert_key(int key) {
             clamp_cursor(w, MODE_NORMAL);
             lsp_did_change(w->buf);
             break;
-        case KEY_CTRL_T:
+        case BIND_MARKS_MENU:
             E.comp_open = false;
             E.marks_open = true;
             E.marks_sel = 0;
             E.marks_off = 0;
             break;
-        case KEY_CTRL_Q:
+        case BIND_FORCE_QUIT:
             win_close_current(true);
             break;
         case KEY_MOUSE:
             handle_mouse_event();
             break;
-        case KEY_CTRL_ARROW_LEFT:
+        case BIND_WORD_BACK_ARROW:
             E.comp_open = false;
             move_word_back(w, false);
             break;
-        case KEY_CTRL_ARROW_RIGHT:
+        case BIND_WORD_FWD_ARROW:
             E.comp_open = false;
             move_word_forward(w, false, false);
             break;
-        case KEY_CTRL_H:
+        case BIND_INS_LEFT:
         case KEY_ARROW_LEFT:
             move_left(w, MODE_INSERT);
             comp_update_path_insert();
             break;
-        case KEY_CTRL_J:
+        case BIND_INS_DOWN:
             if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + 1) % E.comp_count;
             else move_down(w, MODE_INSERT);
             break;
@@ -8157,7 +8357,7 @@ static void process_insert_key(int key) {
             if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + 1) % E.comp_count;
             else move_down(w, MODE_INSERT);
             break;
-        case KEY_CTRL_K:
+        case BIND_INS_UP:
             if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + E.comp_count - 1) % E.comp_count;
             else move_up(w, MODE_INSERT);
             break;
@@ -8165,7 +8365,7 @@ static void process_insert_key(int key) {
             if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + E.comp_count - 1) % E.comp_count;
             else move_up(w, MODE_INSERT);
             break;
-        case KEY_CTRL_L:
+        case BIND_INS_RIGHT_OR_ACCEPT:
             if (E.comp_open && E.comp_count > 0) {
                 comp_accept();
             } else {
@@ -8210,20 +8410,20 @@ static void process_insert_key(int key) {
             comp_update_path_insert();
             break;
         }
-        case KEY_CTRL_W:
+        case BIND_INS_DEL_WORD_BACK:
             insert_delete_word_back();
             comp_update_path_insert();
             break;
-        case KEY_CTRL_E:
+        case BIND_INS_DEL_WORD_FWD:
             delete_word_forward();
             comp_update_path_insert();
             break;
-        case KEY_CTRL_Z:
+        case BIND_INS_UNDO:
             buffer_undo(w);
             clamp_cursor(w, MODE_INSERT);
             E.comp_open = false;
             break;
-        case KEY_CTRL_R:
+        case BIND_INS_REDO:
             buffer_redo(w);
             clamp_cursor(w, MODE_INSERT);
             E.comp_open = false;
@@ -8662,9 +8862,9 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             return;
         } else if (sp == 1) {
-            if (key == 'c') {
+            if (key == BIND_SPC_TAB_OR_HELP) {
                 int nb = read_byte_timeout(220);
-                if (nb == 'h') {
+                if (nb == BIND_SPC_HELP_SECOND) {
                     clear_pending();
                     E.help_open = true;
                     E.help_off = 0;
@@ -8678,12 +8878,12 @@ static void process_normal_or_visual_key(int key) {
                 tab_create();
                 return;
             }
-            if (key == 'n') {
+            if (key == BIND_SPC_TAB_NEXT) {
                 clear_pending();
                 tab_next();
                 return;
             }
-            if (key == 'p') {
+            if (key == BIND_SPC_TAB_PREV) {
                 clear_pending();
                 tab_prev();
                 return;
@@ -8694,22 +8894,22 @@ static void process_normal_or_visual_key(int key) {
                 if (idx < E.num_tabs) tab_switch(idx);
                 return;
             }
-            if (key == 'h' || key == 'j' || key == 'k' || key == 'l') {
+            if (key == BIND_SPC_WIN_LEFT || key == BIND_SPC_WIN_DOWN || key == BIND_SPC_WIN_UP || key == BIND_SPC_WIN_RIGHT) {
                 clear_pending();
                 win_move_dir((char)key);
                 return;
             }
-            if (key == 'x') {
+            if (key == BIND_SPC_WIN_CLOSE) {
                 clear_pending();
                 win_close_current(false);
                 return;
             }
-            if (key == 'i') {
+            if (key == BIND_SPC_SPLIT_V) {
                 clear_pending();
                 win_split(SPLIT_V, NULL);
                 return;
             }
-            if (key == 'u') {
+            if (key == BIND_SPC_SPLIT_H) {
                 clear_pending();
                 win_split(SPLIT_H, NULL);
                 return;
@@ -8717,7 +8917,7 @@ static void process_normal_or_visual_key(int key) {
             E.space_seq = 0;
         } else if (sp == 2) {
             E.space_seq = 0;
-            if (key == 'h') {
+            if (key == BIND_SPC_HELP_SECOND) {
                 clear_pending();
                 E.help_open = true;
                 E.help_off = 0;
@@ -8770,8 +8970,8 @@ static void process_normal_or_visual_key(int key) {
             return;
         }
 
-        if (mp == 'g') {
-            if (key == 'g') {
+        if (mp == BIND_PREFIX_G) {
+            if (key == BIND_G_TOP) {
                 bool has_cnt = E.has_count1 || E.has_count2;
                 int cnt = E.has_count2 ? E.count2 : (E.has_count1 ? E.count1 : 1);
                 size_t target = (has_cnt && cnt >= 1) ? (size_t)(cnt - 1) : 0;
@@ -8784,7 +8984,7 @@ static void process_normal_or_visual_key(int key) {
                 if (E.op_char) {
                     apply_op_motion(w, E.op_char, sr, sc, true, true, true);
                 }
-            } else if (key == 'v') {
+            } else if (key == BIND_G_RESELECT_VIS) {
                 if (b->has_last_vis && b->num_lines > 0) {
                     size_t ar = b->last_vis_anchor_row;
                     size_t ac = b->last_vis_anchor_col;
@@ -8802,7 +9002,7 @@ static void process_normal_or_visual_key(int key) {
                     E.mode = b->last_vis_mode;
                     clamp_cursor(w, E.mode);
                 }
-            } else if (key == 'c') {
+            } else if (key == BIND_G_COMMENT) {
                 if (E.mode == MODE_VISUAL_LINE) {
                     size_t sr, er;
                     visual_line_bounds(&sr, &er);
@@ -8837,11 +9037,11 @@ static void process_normal_or_visual_key(int key) {
                 case CTRL_KEY('s'):
                     win_split(SPLIT_H, NULL);
                     break;
-                case 'v':
+                case BIND_MODE_VISUAL:
                 case CTRL_KEY('v'):
                     win_split(SPLIT_V, NULL);
                     break;
-                case 'w':
+                case BIND_WORD_FWD:
                 case KEY_CTRL_W:
                     win_cycle_next();
                     break;
@@ -8896,43 +9096,43 @@ static void process_normal_or_visual_key(int key) {
     int eff_count = (E.has_count1 ? E.count1 : 1) * (E.has_count2 ? E.count2 : 1);
 
     if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE || E.mode == MODE_VISUAL_BLOCK) {
-        if (key == KEY_CTRL_J) {
+        if (key == BIND_VIS_MOVE_LINES_DOWN) {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             visual_move_lines(1);
             return;
         }
-        if (key == KEY_CTRL_K) {
+        if (key == BIND_VIS_MOVE_LINES_UP) {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             visual_move_lines(-1);
             return;
         }
-        if (key == 'd' || key == 'x') {
+        if (key == BIND_VIS_DEL || key == BIND_VIS_DEL_ALT) {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             visual_delete_selection();
             return;
         }
-        if (key == 'c' || key == 's') {
+        if (key == BIND_VIS_CHANGE || key == BIND_VIS_SUB) {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             visual_delete_selection();
             E.mode = MODE_INSERT;
             return;
         }
-        if (key == 'y') {
+        if (key == BIND_VIS_YANK) {
             clear_pending();
             visual_yank_selection();
             return;
         }
-        if (key == 'z') {
+        if (key == BIND_VIS_CASE) {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             visual_toggle_case();
             return;
         }
-        if (key == 'p' || key == 'P') {
+        if (key == BIND_VIS_PASTE || key == BIND_VIS_PASTE_ALT) {
             clear_pending();
             visual_paste_replace(eff_count);
             return;
@@ -8962,17 +9162,17 @@ static void process_normal_or_visual_key(int key) {
     size_t sr = w->row, sc = w->col;
 
     switch (key) {
-        case KEY_CTRL_C:
+        case BIND_COPY_FILE:
             clear_pending();
             yank_entire_file(b);
             break;
-        case ' ':
+        case BIND_LEADER:
             if (E.mode == MODE_NORMAL) {
                 clear_pending();
                 E.space_seq = 1;
             }
             break;
-        case KEY_ESC:
+        case BIND_MODE_NORMAL:
             clear_pending();
             E.search_hl_active = false;
             E.mode = MODE_NORMAL;
@@ -8992,25 +9192,25 @@ static void process_normal_or_visual_key(int key) {
             apply_op_motion(w, E.op_char, sr, sc, false, false, (w->row != sr || w->col != sc));
             clear_pending();
             break;
-        case 'h':
+        case BIND_MOVE_LEFT:
         case KEY_ARROW_LEFT:
             for (int i = 0; i < eff_count; i++) move_left(w, E.mode);
             apply_op_motion(w, E.op_char, sr, sc, false, false, (w->row != sr || w->col != sc));
             clear_pending();
             break;
-        case 'j':
+        case BIND_MOVE_DOWN:
         case KEY_ARROW_DOWN:
             for (int i = 0; i < eff_count; i++) move_down(w, E.mode);
             apply_op_motion(w, E.op_char, sr, sc, true, true, true);
             clear_pending();
             break;
-        case 'k':
+        case BIND_MOVE_UP:
         case KEY_ARROW_UP:
             for (int i = 0; i < eff_count; i++) move_up(w, E.mode);
             apply_op_motion(w, E.op_char, sr, sc, true, true, true);
             clear_pending();
             break;
-        case 'l':
+        case BIND_MOVE_RIGHT:
         case KEY_ARROW_RIGHT:
             for (int i = 0; i < eff_count; i++) move_right(w, E.mode);
             if (E.op_char && w->row == sr && w->col == sc && b->lines[w->row].len > 0) {
@@ -9020,16 +9220,16 @@ static void process_normal_or_visual_key(int key) {
             }
             clear_pending();
             break;
-        case '0':
-        case KEY_TAB:
+        case BIND_LINE_START:
+        case BIND_LINE_START_TAB:
         case KEY_HOME:
             w->col = 0;
             w->pref_col = 0;
             apply_op_motion(w, E.op_char, sr, sc, false, false, (w->col != sc));
             clear_pending();
             break;
-        case 'q':
-        case '^': {
+        case BIND_FIRST_NONBLANK_ALT:
+        case BIND_FIRST_NONBLANK: {
             Line *l = &b->lines[w->row];
             size_t c = 0;
             while (c < l->len && isspace((unsigned char)l->data[c])) c++;
@@ -9040,8 +9240,8 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         }
-        case '$':
-        case KEY_CTRL_A:
+        case BIND_LINE_END:
+        case BIND_LINE_END_ALT:
         case KEY_END:
             if (eff_count > 1) {
                 for (int i = 1; i < eff_count; i++) move_down(w, E.mode);
@@ -9051,7 +9251,7 @@ static void process_normal_or_visual_key(int key) {
             apply_op_motion(w, E.op_char, sr, sc, false, true, true);
             clear_pending();
             break;
-        case 'G': {
+        case BIND_GOTO_EOF: {
             bool has_cnt = E.has_count1 || E.has_count2;
             int cnt = E.has_count2 ? E.count2 : (E.has_count1 ? E.count1 : 0);
             size_t target = (has_cnt && cnt >= 1) ? (size_t)(cnt - 1) : (b->num_lines - 1);
@@ -9064,8 +9264,8 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         }
-        case 'g':
-            E.motion_prefix = 'g';
+        case BIND_PREFIX_G:
+            E.motion_prefix = BIND_PREFIX_G;
             break;
         case 'H':
             w->row = w->row_off;
@@ -9073,7 +9273,7 @@ static void process_normal_or_visual_key(int key) {
             apply_op_motion(w, E.op_char, sr, sc, true, true, true);
             clear_pending();
             break;
-        case 'M': {
+        case BIND_SCREEN_MID: {
             int text_rows = w->height - 1;
             size_t mid = w->row_off + (size_t)(text_rows / 2);
             if (mid >= b->num_lines) mid = b->num_lines - 1;
@@ -9083,7 +9283,7 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         }
-        case 'L': {
+        case BIND_SCREEN_BOT: {
             int text_rows = w->height - 1;
             size_t bot = w->row_off + (size_t)(text_rows > 0 ? text_rows - 1 : 0);
             if (bot >= b->num_lines) bot = b->num_lines - 1;
@@ -9094,16 +9294,16 @@ static void process_normal_or_visual_key(int key) {
             break;
         }
         case KEY_PAGE_UP:
-        case KEY_CTRL_B:
+        case BIND_PAGE_UP:
             for (int i = 0; i < (w->height - 2) * eff_count; i++) move_up(w, E.mode);
             clear_pending();
             break;
         case KEY_PAGE_DOWN:
-        case KEY_CTRL_F:
+        case BIND_PAGE_DOWN:
             for (int i = 0; i < (w->height - 2) * eff_count; i++) move_down(w, E.mode);
             clear_pending();
             break;
-        case KEY_CTRL_J: {
+        case BIND_SCROLL_DOWN: {
             int step = eff_count;
             while (step-- > 0 && w->row_off + 1 < b->num_lines) {
                 w->row_off++;
@@ -9115,7 +9315,7 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         }
-        case KEY_CTRL_K: {
+        case BIND_SCROLL_UP: {
             int step = eff_count;
             int text_rows = w->height - 1;
             if (text_rows < 1) text_rows = 1;
@@ -9138,7 +9338,7 @@ static void process_normal_or_visual_key(int key) {
             apply_op_motion(w, E.op_char, sr, sc, false, false, (w->row != sr || w->col != sc));
             clear_pending();
             break;
-        case 'W':
+        case BIND_BIGWORD_FWD:
             for (int i = 0; i < eff_count; i++) {
                 bool op_last = (E.op_char != 0 && i == eff_count - 1);
                 move_word_forward(w, true, op_last);
@@ -9146,31 +9346,31 @@ static void process_normal_or_visual_key(int key) {
             apply_op_motion(w, E.op_char, sr, sc, false, false, (w->row != sr || w->col != sc));
             clear_pending();
             break;
-        case 'e':
+        case BIND_WORD_END:
             for (int i = 0; i < eff_count; i++) move_word_end(w, false);
             apply_op_motion(w, E.op_char, sr, sc, false, true, true);
             clear_pending();
             break;
-        case 'E':
-        case KEY_CTRL_L:
+        case BIND_BIGWORD_END:
+        case BIND_BIGWORD_END_ALT:
             for (int i = 0; i < eff_count; i++) move_word_end(w, true);
             apply_op_motion(w, E.op_char, sr, sc, false, true, true);
             clear_pending();
             break;
-        case 'b':
+        case BIND_WORD_BACK:
             for (int i = 0; i < eff_count; i++) move_word_back(w, false);
             apply_op_motion(w, E.op_char, sr, sc, false, false, (w->row != sr || w->col != sc));
             clear_pending();
             break;
-        case 'B':
-        case KEY_CTRL_H:
+        case BIND_BIGWORD_BACK:
+        case BIND_BIGWORD_BACK_ALT:
             for (int i = 0; i < eff_count; i++) move_word_back(w, true);
             apply_op_motion(w, E.op_char, sr, sc, false, false, (w->row != sr || w->col != sc));
             clear_pending();
             break;
 
-        case 'f':
-        case 'F':
+        case BIND_FIND_CHAR_FWD:
+        case BIND_FIND_CHAR_BWD:
             E.motion_prefix = key;
             break;
 
@@ -9186,7 +9386,7 @@ static void process_normal_or_visual_key(int key) {
                 E.mode = MODE_VISUAL;
             }
             break;
-        case 'V':
+        case BIND_MODE_VISUAL_LINE:
             clear_pending();
             if (E.mode == MODE_VISUAL_LINE) {
                 E.mode = MODE_NORMAL;
@@ -9198,7 +9398,7 @@ static void process_normal_or_visual_key(int key) {
                 E.mode = MODE_VISUAL_LINE;
             }
             break;
-        case KEY_CTRL_V:
+        case BIND_MODE_VISUAL_BLOCK:
             clear_pending();
             if (E.mode == MODE_VISUAL_BLOCK) {
                 E.mode = MODE_NORMAL;
@@ -9211,12 +9411,12 @@ static void process_normal_or_visual_key(int key) {
             }
             break;
 
-        case 'i':
+        case BIND_MODE_INSERT:
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             E.mode = MODE_INSERT;
             break;
-        case 'I': {
+        case BIND_MODE_INSERT_BOL: {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             if (E.mode == MODE_VISUAL_BLOCK) {
@@ -9240,7 +9440,7 @@ static void process_normal_or_visual_key(int key) {
             E.mode = MODE_INSERT;
             break;
         }
-        case 'a': {
+        case BIND_MODE_APPEND: {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             Line *l = &b->lines[w->row];
@@ -9273,7 +9473,7 @@ static void process_normal_or_visual_key(int key) {
             }
             E.mode = MODE_INSERT;
             break;
-        case 'o': {
+        case BIND_OPEN_BELOW: {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             char ind[256];
@@ -9286,7 +9486,7 @@ static void process_normal_or_visual_key(int key) {
             E.mode = MODE_INSERT;
             break;
         }
-        case KEY_CTRL_O:
+        case BIND_OPEN_BELOW_NORMAL:
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             buffer_insert_line(b, w->row + 1, "", 0);
@@ -9296,7 +9496,7 @@ static void process_normal_or_visual_key(int key) {
             b->dirty = true; b->edit_seq++;
             break;
         case KEY_ENTER:
-        case KEY_CTRL_SHIFT_O:
+        case BIND_OPEN_ABOVE_NORMAL:
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             buffer_insert_line(b, w->row, "", 0);
@@ -9304,7 +9504,7 @@ static void process_normal_or_visual_key(int key) {
             w->pref_col = 0;
             b->dirty = true; b->edit_seq++;
             break;
-        case 'O': {
+        case BIND_OPEN_ABOVE: {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             char ind[256];
@@ -9317,7 +9517,7 @@ static void process_normal_or_visual_key(int key) {
             break;
         }
 
-        case 's': {
+        case BIND_SUB_CHAR: {
             buffer_push_undo(b, w->row, w->col);
             Line *l = &b->lines[w->row];
             if (l->len > 0 && w->col < l->len) {
@@ -9332,7 +9532,7 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         }
-        case 'S': {
+        case BIND_SUB_LINE: {
             buffer_push_undo(b, w->row, w->col);
             size_t end_r = w->row + (size_t)eff_count - 1;
             if (end_r >= b->num_lines) end_r = b->num_lines - 1;
@@ -9350,7 +9550,7 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         }
-        case 'z': {
+        case BIND_TOGGLE_CASE: {
             Line *l = &b->lines[w->row];
             if (l->len > 0 && w->col < l->len) {
                 buffer_push_undo(b, w->row, w->col);
@@ -9371,7 +9571,7 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         }
-        case 'x': {
+        case BIND_DEL_CHAR: {
             Line *l = &b->lines[w->row];
             if (l->len > 0 && w->col < l->len) {
                 buffer_push_undo(b, w->row, w->col);
@@ -9398,7 +9598,7 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         }
-        case 'D': {
+        case BIND_DEL_LINE_CONTENT: {
             Line *l = &b->lines[w->row];
             if (l->len > 0) {
                 buffer_push_undo(b, w->row, w->col);
@@ -9413,12 +9613,12 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         }
-        case 'd':
-        case 'y':
-        case 'c':
+        case BIND_OP_DELETE:
+        case BIND_OP_YANK:
+        case BIND_OP_CHANGE:
             E.op_char = key;
             break;
-        case 'Y': {
+        case BIND_YANK_LINE: {
             size_t end_r = w->row + (size_t)eff_count - 1;
             if (end_r >= b->num_lines) end_r = b->num_lines - 1;
             yank_lines_range(b, w->row, end_r);
@@ -9426,7 +9626,7 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         }
-        case 'p':
+        case BIND_PASTE_AFTER:
             sync_yank_from_clipboard();
             if (E.yank_buf) buffer_push_undo(b, w->row, w->col);
             paste_yank(w, false, eff_count);
@@ -9439,25 +9639,25 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
 
-        case KEY_CTRL_W:
+        case BIND_DEL_WORD_BACK:
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             insert_delete_word_back();
             clamp_cursor(w, E.mode);
             break;
-        case KEY_CTRL_E:
+        case BIND_DEL_WORD_FWD:
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
             delete_word_forward();
             clamp_cursor(w, E.mode);
             break;
 
-        case ':':
-        case ';':
+        case BIND_CMD_MODE:
+        case BIND_CMD_MODE_ALT:
             clear_pending();
             enter_command_mode(MODE_COMMAND);
             break;
-        case '/':
+        case BIND_SEARCH_MODE:
             clear_pending();
             enter_command_mode(MODE_SEARCH);
             break;
@@ -9465,12 +9665,12 @@ static void process_normal_or_visual_key(int key) {
             for (int i = 0; i < eff_count; i++) perform_search(E.search_query, true);
             clear_pending();
             break;
-        case 'N':
+        case BIND_SEARCH_PREV:
             for (int i = 0; i < eff_count; i++) perform_search(E.search_query, false);
             clear_pending();
             break;
 
-        case '}':
+        case BIND_PARA_NEXT:
             for (int i = 0; i < eff_count; i++) move_paragraph(w, true);
             apply_op_motion(w, E.op_char, sr, sc, true, true, true);
             clear_pending();
@@ -9480,13 +9680,13 @@ static void process_normal_or_visual_key(int key) {
             apply_op_motion(w, E.op_char, sr, sc, true, true, true);
             clear_pending();
             break;
-        case '[':
-        case ']':
+        case BIND_SECTION_PREV:
+        case BIND_SECTION_NEXT:
             E.motion_prefix = key;
             break;
 
-        case '>':
-        case '<': {
+        case BIND_INDENT:
+        case BIND_UNINDENT: {
             bool is_indent = (key == '>');
             if (E.mode == MODE_VISUAL_LINE) {
                 size_t sr, er;
@@ -9510,57 +9710,57 @@ static void process_normal_or_visual_key(int key) {
             break;
         }
 
-        case 'u':
-        case KEY_CTRL_Z:
+        case BIND_UNDO:
+        case BIND_UNDO_ALT:
             clear_pending();
             for (int i = 0; i < eff_count; i++) buffer_undo(w);
             clamp_cursor(w, MODE_NORMAL);
             break;
-        case KEY_CTRL_R:
+        case BIND_REDO:
             clear_pending();
             for (int i = 0; i < eff_count; i++) buffer_redo(w);
             clamp_cursor(w, MODE_NORMAL);
             break;
 
-        case KEY_CTRL_D:
+        case BIND_TERM_TOGGLE:
             clear_pending();
             if (E.mode == MODE_NORMAL) term_toggle_right();
             break;
-        case KEY_CTRL_N:
+        case BIND_TREE_TOGGLE:
             clear_pending();
             if (E.mode == MODE_NORMAL) tree_toggle();
             break;
-        case KEY_ALT_H:
+        case BIND_PANEL_SHRINK:
             clear_pending();
             resize_side_panel(-4);
             break;
-        case KEY_ALT_L:
+        case BIND_PANEL_GROW:
             clear_pending();
             resize_side_panel(4);
             break;
-        case KEY_CTRL_Q:
+        case BIND_FORCE_QUIT:
             clear_pending();
             win_close_current(true);
             break;
 
-        case '.':
+        case BIND_MARK_ADD:
             clear_pending();
             buffer_add_mark(b, w->row, w->col);
             break;
 
-        case KEY_CTRL_T:
+        case BIND_MARKS_MENU:
             clear_pending();
             E.marks_open = true;
             E.marks_sel = 0;
             E.marks_off = 0;
             break;
 
-        case 'K':
+        case BIND_MAN_WORD:
             clear_pending();
             open_man_in_term();
             break;
 
-        case 'm':
+        case BIND_FILE_MANAGER:
             if (E.mode == MODE_NORMAL) {
                 clear_pending();
                 fm_open_panel();
@@ -9578,20 +9778,20 @@ static void process_normal_or_visual_key(int key) {
 }
 
 static void term_send_key(int key) {
-    if (key == KEY_CTRL_D) {
+    if (key == BIND_TERM_TOGGLE) {
         term_close();
         return;
     }
-    if (key == KEY_CTRL_N) {
+    if (key == BIND_TREE_TOGGLE) {
         term_close();
         tree_toggle();
         return;
     }
-    if (key == KEY_ALT_H) {
+    if (key == BIND_PANEL_SHRINK) {
         resize_side_panel(-4);
         return;
     }
-    if (key == KEY_ALT_L) {
+    if (key == BIND_PANEL_GROW) {
         resize_side_panel(4);
         return;
     }
@@ -9625,11 +9825,11 @@ static void editor_process_keypress(void) {
     if (key == KEY_NULL) return;
 
     if (E.cmd_out_open) {
-        if (key == KEY_ENTER || key == KEY_ESC || key == 'q') {
+        if (key == KEY_ENTER || key == KEY_ESC || key == BIND_MODAL_CLOSE) {
             cmd_out_close();
-        } else if (key == 'j' || key == KEY_ARROW_DOWN) {
+        } else if (key == BIND_MODAL_DOWN || key == KEY_ARROW_DOWN) {
             if (E.cmd_out_off + 1 < E.cmd_out_count) E.cmd_out_off++;
-        } else if (key == 'k' || key == KEY_ARROW_UP) {
+        } else if (key == BIND_MODAL_UP || key == KEY_ARROW_UP) {
             if (E.cmd_out_off > 0) E.cmd_out_off--;
         }
         return;
@@ -9680,30 +9880,30 @@ static void editor_process_keypress(void) {
             }
             return;
         }
-        if (key == KEY_ESC || key == 'q' || key == KEY_CTRL_C) {
+        if (key == KEY_ESC || key == BIND_MODAL_CLOSE || key == KEY_CTRL_C) {
             E.help_open = false;
-        } else if (key == '/') {
+        } else if (key == BIND_HELP_SEARCH) {
             E.help_search_active = true;
             E.help_query[0] = '\0';
             E.help_qlen = 0;
             E.help_has_match = false;
-        } else if (key == 'n') {
+        } else if (key == BIND_HELP_SEARCH_NEXT) {
             if (E.help_query[0] && total > 0) help_find_match((E.help_match_line + 1) % total, 1);
-        } else if (key == 'N') {
+        } else if (key == BIND_HELP_SEARCH_PREV) {
             if (E.help_query[0] && total > 0) help_find_match((E.help_match_line + total - 1) % total, -1);
-        } else if (key == 'j' || key == KEY_ARROW_DOWN) {
+        } else if (key == BIND_MODAL_DOWN || key == KEY_ARROW_DOWN) {
             if (E.help_off < max_off) E.help_off++;
-        } else if (key == 'k' || key == KEY_ARROW_UP) {
+        } else if (key == BIND_MODAL_UP || key == KEY_ARROW_UP) {
             if (E.help_off > 0) E.help_off--;
-        } else if (key == KEY_CTRL_D || key == KEY_PAGE_DOWN) {
+        } else if (key == BIND_HELP_HALF_DOWN || key == KEY_PAGE_DOWN) {
             E.help_off += (size_t)(inner_h / 2 + 1);
             if (E.help_off > max_off) E.help_off = max_off;
-        } else if (key == CTRL_KEY('u') || key == KEY_PAGE_UP) {
+        } else if (key == BIND_HELP_HALF_UP || key == KEY_PAGE_UP) {
             size_t step = (size_t)(inner_h / 2 + 1);
             E.help_off = (E.help_off > step) ? (E.help_off - step) : 0;
-        } else if (key == 'g') {
+        } else if (key == BIND_MODAL_TOP) {
             E.help_off = 0;
-        } else if (key == 'G') {
+        } else if (key == BIND_MODAL_BOT) {
             E.help_off = max_off;
         }
         return;
@@ -9712,23 +9912,23 @@ static void editor_process_keypress(void) {
         if (E.marks_open) {
         WinNode *w = E.cur_win;
         Buffer *b = w->buf;
-        if (key == KEY_ESC || key == 'q' || key == KEY_CTRL_T || key == KEY_CTRL_C) {
+        if (key == KEY_ESC || key == BIND_MODAL_CLOSE || key == BIND_MARKS_MENU || key == KEY_CTRL_C) {
             E.marks_open = false;
-        } else if (key == KEY_CTRL_X) {
+        } else if (key == BIND_MARKS_CLEAR) {
             buffer_clear_marks(b);
             E.marks_sel = 0;
             E.marks_off = 0;
             set_status(false, "Cleared all marks");
         } else if (b->num_marks > 0) {
-            if (key == 'j' || key == KEY_ARROW_DOWN) {
+            if (key == BIND_MODAL_DOWN || key == KEY_ARROW_DOWN) {
                 if (E.marks_sel + 1 < b->num_marks) E.marks_sel++;
-            } else if (key == 'k' || key == KEY_ARROW_UP) {
+            } else if (key == BIND_MODAL_UP || key == KEY_ARROW_UP) {
                 if (E.marks_sel > 0) E.marks_sel--;
-            } else if (key == 'g') {
+            } else if (key == BIND_MODAL_TOP) {
                 E.marks_sel = 0;
-            } else if (key == 'G') {
+            } else if (key == BIND_MODAL_BOT) {
                 E.marks_sel = b->num_marks - 1;
-            } else if (key == 'l' || key == KEY_ARROW_RIGHT || key == KEY_ENTER) {
+            } else if (key == BIND_MARKS_JUMP || key == KEY_ARROW_RIGHT || key == KEY_ENTER) {
                 Mark m = b->marks[E.marks_sel];
                 w->row = (m.row < b->num_lines) ? m.row : (b->num_lines - 1);
                 w->col = m.col;
@@ -9736,7 +9936,7 @@ static void editor_process_keypress(void) {
                 E.mode = MODE_NORMAL;
                 clamp_cursor(w, MODE_NORMAL);
                 E.marks_open = false;
-            } else if (key == 'h' || key == KEY_ARROW_LEFT) {
+            } else if (key == BIND_MARKS_DEL || key == KEY_ARROW_LEFT) {
                 buffer_delete_mark(b, E.marks_sel);
                 if (E.marks_sel >= b->num_marks && b->num_marks > 0) {
                     E.marks_sel = b->num_marks - 1;
@@ -9751,7 +9951,7 @@ static void editor_process_keypress(void) {
         return;
     }
 
-    if (key == KEY_CTRL_X) {
+    if (key == BIND_PASTE_CLIPBOARD) {
         paste_clipboard_any_mode();
         return;
     }
