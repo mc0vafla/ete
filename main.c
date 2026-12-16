@@ -69,7 +69,8 @@ enum {
     KEY_END,
     KEY_PAGE_UP,
     KEY_PAGE_DOWN,
-    KEY_MOUSE
+    KEY_MOUSE,
+    KEY_UNICODE_BASE = 0x100000
 };
 
 typedef enum {
@@ -459,6 +460,33 @@ static uint32_t cp_tolower(uint32_t cp) {
     return cp;
 }
 
+static size_t encode_utf8_cp(uint32_t cp, char out[5]) {
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        out[1] = '\0';
+        return 1;
+    } else if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        out[2] = '\0';
+        return 2;
+    } else if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        out[3] = '\0';
+        return 3;
+    } else if (cp <= 0x10FFFF) {
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+        out[4] = '\0';
+        return 4;
+    }
+    return 0;
+}
+
 static bool is_word_char(unsigned char c) {
     return isalnum(c) || c == '_' || c >= 0x80;
 }
@@ -570,15 +598,6 @@ static int read_byte_timeout(int timeout_ms) {
 }
 
 static int read_key(void) {
-    static unsigned char pending_utf8[8];
-    static int pending_utf8_len = 0;
-    static int pending_utf8_pos = 0;
-    if (pending_utf8_pos < pending_utf8_len) {
-        return (int)pending_utf8[pending_utf8_pos++];
-    }
-    pending_utf8_len = 0;
-    pending_utf8_pos = 0;
-
     unsigned char c = 0;
     while (1) {
         if (winch_received) {
@@ -702,26 +721,7 @@ static int read_key(void) {
                         }
                         if (!(m & 4) && !(m & 2) && cp >= 32) {
                             if (cp < 127) return cp;
-                            if (cp >= 128 && cp <= 0x10FFFF) {
-                                if (cp < 0x800) {
-                                    pending_utf8[0] = (unsigned char)(0xC0 | (cp >> 6));
-                                    pending_utf8[1] = (unsigned char)(0x80 | (cp & 0x3F));
-                                    pending_utf8_len = 2;
-                                } else if (cp < 0x10000) {
-                                    pending_utf8[0] = (unsigned char)(0xE0 | (cp >> 12));
-                                    pending_utf8[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
-                                    pending_utf8[2] = (unsigned char)(0x80 | (cp & 0x3F));
-                                    pending_utf8_len = 3;
-                                } else {
-                                    pending_utf8[0] = (unsigned char)(0xF0 | (cp >> 18));
-                                    pending_utf8[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
-                                    pending_utf8[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
-                                    pending_utf8[3] = (unsigned char)(0x80 | (cp & 0x3F));
-                                    pending_utf8_len = 4;
-                                }
-                                pending_utf8_pos = 1;
-                                return (int)pending_utf8[0];
-                            }
+                            if (cp >= 128 && cp <= 0x10FFFF) return KEY_UNICODE_BASE + cp;
                         }
                         if (m & 2) return KEY_NULL;
                     }
@@ -773,6 +773,29 @@ static int read_key(void) {
             else if ((b1 & 0xF8) == 0xF0) { (void)read_byte_timeout(15); (void)read_byte_timeout(15); (void)read_byte_timeout(15); }
             return KEY_NULL;
         }
+    }
+
+    if (c >= 0xC0) {
+        size_t need = utf8_char_len(c);
+        unsigned char ubuf[4];
+        ubuf[0] = c;
+        bool ok = (need >= 2 && need <= 4);
+        for (size_t i = 1; ok && i < need; i++) {
+            int nb = read_byte_timeout(15);
+            if (nb < 0 || (((unsigned char)nb & 0xC0) != 0x80)) {
+                ok = false;
+                break;
+            }
+            ubuf[i] = (unsigned char)nb;
+        }
+        if (ok) {
+            uint32_t cp = 0;
+            utf8_decode_at((const char *)ubuf, need, 0, &cp);
+            if (cp >= 128 && cp <= 0x10FFFF) {
+                return KEY_UNICODE_BASE + (int)cp;
+            }
+        }
+        return KEY_NULL;
     }
 
     return (int)c;
@@ -6517,6 +6540,14 @@ static void fm_process_key(int key) {
             } else {
                 E.fm_cmd_active = false;
             }
+        } else if (key >= KEY_UNICODE_BASE && key <= KEY_UNICODE_BASE + 0x10FFFF) {
+            char u8[5];
+            size_t ulen = encode_utf8_cp((uint32_t)(key - KEY_UNICODE_BASE), u8);
+            if (ulen > 0 && E.fm_cmd_len + ulen < sizeof(E.fm_cmd)) {
+                memcpy(E.fm_cmd + E.fm_cmd_len, u8, ulen);
+                E.fm_cmd_len += ulen;
+                E.fm_cmd[E.fm_cmd_len] = '\0';
+            }
         } else if (key >= 32 && key < 256 && key != 127) {
             if (E.fm_cmd_len + 1 < sizeof(E.fm_cmd)) {
                 E.fm_cmd[E.fm_cmd_len++] = (char)key;
@@ -6539,6 +6570,15 @@ static void fm_process_key(int key) {
                 if (E.fm_qlen > 0) fm_find_match(0, 1);
             } else {
                 E.fm_search_active = false;
+            }
+        } else if (key >= KEY_UNICODE_BASE && key <= KEY_UNICODE_BASE + 0x10FFFF) {
+            char u8[5];
+            size_t ulen = encode_utf8_cp((uint32_t)(key - KEY_UNICODE_BASE), u8);
+            if (ulen > 0 && E.fm_qlen + ulen < sizeof(E.fm_query)) {
+                memcpy(E.fm_query + E.fm_qlen, u8, ulen);
+                E.fm_qlen += ulen;
+                E.fm_query[E.fm_qlen] = '\0';
+                fm_find_match(E.fm_sel, 1);
             }
         } else if (key >= 32 && key < 256 && key != 127) {
             if (E.fm_qlen + 1 < sizeof(E.fm_query)) {
@@ -7598,7 +7638,17 @@ static void process_command_or_search_key(int key) {
         preview_jump_to_match_if_hidden();
         return;
     }
-    if (key >= 32 && key < 256 && key != 127) {
+    if (key >= KEY_UNICODE_BASE && key <= KEY_UNICODE_BASE + 0x10FFFF) {
+        char u8[5];
+        size_t ulen = encode_utf8_cp((uint32_t)(key - KEY_UNICODE_BASE), u8);
+        if (ulen > 0 && E.cmd_len + ulen < sizeof(E.cmd_buf)) {
+            memcpy(E.cmd_buf + E.cmd_len, u8, ulen);
+            E.cmd_len += ulen;
+            E.cmd_buf[E.cmd_len] = '\0';
+            if (E.mode == MODE_COMMAND) comp_update_path_cmd();
+            preview_jump_to_match_if_hidden();
+        }
+    } else if (key >= 32 && key < 256 && key != 127) {
         if (E.cmd_len + 1 < sizeof(E.cmd_buf)) {
             E.cmd_buf[E.cmd_len++] = (char)key;
             E.cmd_buf[E.cmd_len] = '\0';
@@ -7977,7 +8027,18 @@ static void process_insert_key(int key) {
             else insert_char_at_cursor('\t');
             break;
         default:
-            if (key >= 32 && key < 256 && key != 127) {
+            if (key >= KEY_UNICODE_BASE && key <= KEY_UNICODE_BASE + 0x10FFFF) {
+                char u8[5];
+                size_t ulen = encode_utf8_cp((uint32_t)(key - KEY_UNICODE_BASE), u8);
+                if (ulen > 0) {
+                    line_insert_bytes(&w->buf->lines[w->row], w->col, u8, ulen);
+                    w->col += ulen;
+                    w->pref_col = w->col;
+                    w->buf->dirty = true;
+                    w->buf->edit_seq++;
+                    comp_update_path_insert();
+                }
+            } else if (key >= 32 && key < 256 && key != 127) {
                 Line *l = &w->buf->lines[w->row];
                 char ch = (char)key;
                 if (ch == '}' && w->col > 0) {
@@ -9292,6 +9353,11 @@ static void term_send_key(int key) {
     else if (key == KEY_ARROW_LEFT) { memcpy(seq, "\x1b[D", 3); slen = 3; }
     else if (key == KEY_CTRL_ARROW_LEFT) { memcpy(seq, "\x1b[1;5D", 6); slen = 6; }
     else if (key == KEY_CTRL_ARROW_RIGHT) { memcpy(seq, "\x1b[1;5C", 6); slen = 6; }
+    else if (key >= KEY_UNICODE_BASE && key <= KEY_UNICODE_BASE + 0x10FFFF) {
+        char u8[5];
+        size_t ulen = encode_utf8_cp((uint32_t)(key - KEY_UNICODE_BASE), u8);
+        if (ulen > 0 && ulen <= sizeof(seq)) { memcpy(seq, u8, ulen); slen = ulen; }
+    }
     else if (key >= 0 && key < 256) { seq[0] = (char)key; slen = 1; }
     if (slen > 0) {
         ssize_t r = write(E.term_fd, seq, slen);
@@ -9340,6 +9406,15 @@ static void editor_process_keypress(void) {
                     help_find_match(0, 1);
                 } else {
                     E.help_search_active = false;
+                }
+            } else if (key >= KEY_UNICODE_BASE && key <= KEY_UNICODE_BASE + 0x10FFFF) {
+                char u8[5];
+                size_t ulen = encode_utf8_cp((uint32_t)(key - KEY_UNICODE_BASE), u8);
+                if (ulen > 0 && E.help_qlen + ulen < sizeof(E.help_query)) {
+                    memcpy(E.help_query + E.help_qlen, u8, ulen);
+                    E.help_qlen += ulen;
+                    E.help_query[E.help_qlen] = '\0';
+                    help_find_match(0, 1);
                 }
             } else if (key >= 32 && key < 256 && key != 127) {
                 if (E.help_qlen + 1 < sizeof(E.help_query)) {
