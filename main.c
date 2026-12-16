@@ -49,7 +49,7 @@ enum {
     KEY_CTRL_P = 16,
     KEY_CTRL_Q = 17,
     KEY_CTRL_R = 18,
-    KEY_CTRL_S = 19,
+    KEY_CTRL_T = 20,
     KEY_CTRL_W = 23,
     KEY_CTRL_X = 24,
     KEY_CTRL_Z = 26,
@@ -5944,7 +5944,7 @@ static const char *const help_lines[] = {
     "  Ctrl+Left / Ctrl+Right  Jump by word",
     "  Ctrl+H / J / K / L      Move cursor",
     "  Ctrl+N / Ctrl+P         Manual completion menu",
-    "  Ctrl+S / Ctrl+Q         Marks menu / Force quit",
+    "  Ctrl+T / Ctrl+Q         Marks menu / Force quit",
     "",
     "=== VISUAL MODE (v / V) ===",
     "  v / V                   Charwise / Linewise Visual mode",
@@ -5963,7 +5963,7 @@ static const char *const help_lines[] = {
     "",
     "=== MARKS, TREE, TERMINAL & COMMANDS ===",
     "  .                       Add bookmark mark at cursor",
-    "  Ctrl+S                  Marks menu (l/Enter jump, h del, Ctrl+X clear)",
+    "  Ctrl+T                  Marks menu (l/Enter jump, h del, Ctrl+X clear)",
     "  Ctrl+N                  Toggle file tree (Normal mode only)",
     "  Ctrl+D                  Toggle right terminal (Normal mode only)",
     "  Alt+H / Alt+L           Resize side panel",
@@ -7765,7 +7765,7 @@ static void process_insert_key(int key) {
             clamp_cursor(w, MODE_NORMAL);
             lsp_did_change(w->buf);
             break;
-        case KEY_CTRL_S:
+        case KEY_CTRL_T:
             E.comp_open = false;
             E.marks_open = true;
             E.marks_sel = 0;
@@ -9129,7 +9129,7 @@ static void process_normal_or_visual_key(int key) {
             buffer_add_mark(b, w->row, w->col);
             break;
 
-        case KEY_CTRL_S:
+        case KEY_CTRL_T:
             clear_pending();
             E.marks_open = true;
             E.marks_sel = 0;
@@ -9278,7 +9278,7 @@ static void editor_process_keypress(void) {
         if (E.marks_open) {
         WinNode *w = E.cur_win;
         Buffer *b = w->buf;
-        if (key == KEY_ESC || key == 'q' || key == KEY_CTRL_S || key == KEY_CTRL_C) {
+        if (key == KEY_ESC || key == 'q' || key == KEY_CTRL_T || key == KEY_CTRL_C) {
             E.marks_open = false;
         } else if (key == KEY_CTRL_X) {
             buffer_clear_marks(b);
