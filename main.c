@@ -396,6 +396,69 @@ static size_t utf8_prev(const char *s, size_t pos) {
     return p;
 }
 
+static size_t utf8_decode_at(const char *s, size_t len, size_t pos, uint32_t *out_cp) {
+    if (pos >= len) {
+        *out_cp = 0;
+        return 0;
+    }
+    unsigned char c0 = (unsigned char)s[pos];
+    if (c0 < 0x80) {
+        *out_cp = c0;
+        return 1;
+    }
+    if ((c0 & 0xE0) == 0xC0 && pos + 1 < len) {
+        unsigned char c1 = (unsigned char)s[pos + 1];
+        if ((c1 & 0xC0) == 0x80) {
+            *out_cp = ((uint32_t)(c0 & 0x1F) << 6) | (uint32_t)(c1 & 0x3F);
+            return 2;
+        }
+    } else if ((c0 & 0xF0) == 0xE0 && pos + 2 < len) {
+        unsigned char c1 = (unsigned char)s[pos + 1];
+        unsigned char c2 = (unsigned char)s[pos + 2];
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+            *out_cp = ((uint32_t)(c0 & 0x0F) << 12) |
+                      ((uint32_t)(c1 & 0x3F) << 6) |
+                      (uint32_t)(c2 & 0x3F);
+            return 3;
+        }
+    } else if ((c0 & 0xF8) == 0xF0 && pos + 3 < len) {
+        unsigned char c1 = (unsigned char)s[pos + 1];
+        unsigned char c2 = (unsigned char)s[pos + 2];
+        unsigned char c3 = (unsigned char)s[pos + 3];
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+            *out_cp = ((uint32_t)(c0 & 0x07) << 18) |
+                      ((uint32_t)(c1 & 0x3F) << 12) |
+                      ((uint32_t)(c2 & 0x3F) << 6) |
+                      (uint32_t)(c3 & 0x3F);
+            return 4;
+        }
+    }
+    *out_cp = c0;
+    return 1;
+}
+
+static size_t utf8_char_count(const char *s, size_t len) {
+    size_t cnt = 0;
+    for (size_t i = 0; i < len; ) {
+        i = utf8_next(s, len, i);
+        cnt++;
+    }
+    return cnt;
+}
+
+static bool cp_is_upper(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') return true;
+    if (cp >= 0x0400 && cp <= 0x042F) return true;
+    return false;
+}
+
+static uint32_t cp_tolower(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') return cp + 32;
+    if (cp >= 0x0410 && cp <= 0x042F) return cp + 0x20;
+    if (cp >= 0x0400 && cp <= 0x040F) return cp + 0x50;
+    return cp;
+}
+
 static bool is_word_char(unsigned char c) {
     return isalnum(c) || c == '_' || c >= 0x80;
 }
@@ -507,6 +570,15 @@ static int read_byte_timeout(int timeout_ms) {
 }
 
 static int read_key(void) {
+    static unsigned char pending_utf8[8];
+    static int pending_utf8_len = 0;
+    static int pending_utf8_pos = 0;
+    if (pending_utf8_pos < pending_utf8_len) {
+        return (int)pending_utf8[pending_utf8_pos++];
+    }
+    pending_utf8_len = 0;
+    pending_utf8_pos = 0;
+
     unsigned char c = 0;
     while (1) {
         if (winch_received) {
@@ -628,7 +700,29 @@ static int read_key(void) {
                             if (cp == '_' || cp == '/') return 31;
                             if (cp == ' ') return KEY_NULL;
                         }
-                        if (!(m & 4) && !(m & 2) && cp >= 32 && cp < 127) return cp;
+                        if (!(m & 4) && !(m & 2) && cp >= 32) {
+                            if (cp < 127) return cp;
+                            if (cp >= 128 && cp <= 0x10FFFF) {
+                                if (cp < 0x800) {
+                                    pending_utf8[0] = (unsigned char)(0xC0 | (cp >> 6));
+                                    pending_utf8[1] = (unsigned char)(0x80 | (cp & 0x3F));
+                                    pending_utf8_len = 2;
+                                } else if (cp < 0x10000) {
+                                    pending_utf8[0] = (unsigned char)(0xE0 | (cp >> 12));
+                                    pending_utf8[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+                                    pending_utf8[2] = (unsigned char)(0x80 | (cp & 0x3F));
+                                    pending_utf8_len = 3;
+                                } else {
+                                    pending_utf8[0] = (unsigned char)(0xF0 | (cp >> 18));
+                                    pending_utf8[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+                                    pending_utf8[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+                                    pending_utf8[3] = (unsigned char)(0x80 | (cp & 0x3F));
+                                    pending_utf8_len = 4;
+                                }
+                                pending_utf8_pos = 1;
+                                return (int)pending_utf8[0];
+                            }
+                        }
                         if (m & 2) return KEY_NULL;
                     }
                 } else if (fin == '~') {
@@ -2888,35 +2982,41 @@ static void delete_word_forward(void) {
 
 static bool pat_is_icase(const char *pat) {
     if (!pat) return true;
-    for (const char *p = pat; *p; p++) {
-        if (isupper((unsigned char)*p)) return false;
+    size_t len = strlen(pat);
+    for (size_t i = 0; i < len; ) {
+        uint32_t cp = 0;
+        size_t step = utf8_decode_at(pat, len, i, &cp);
+        if (cp_is_upper(cp)) return false;
+        i += step ? step : 1;
     }
     return true;
 }
 
 static bool match_pat_at(const char *line, size_t line_len, size_t pos,
                          const char *pat, bool icase, size_t *out_end) {
-    const char *p = pat;
-    while (*p) {
-        if (*p == '\\' && p[1] == ',') {
+    size_t pat_len = strlen(pat);
+    size_t p_off = 0;
+    while (p_off < pat_len) {
+        if (pat[p_off] == '\\' && p_off + 1 < pat_len && pat[p_off + 1] == ',') {
             if (pos >= line_len || line[pos] != ',') return false;
             pos++;
-            p += 2;
-        } else if (*p == ',') {
+            p_off += 2;
+        } else if (pat[p_off] == ',') {
             if (pos >= line_len) return false;
             pos = utf8_next(line, line_len, pos);
-            p++;
+            p_off++;
         } else {
             if (pos >= line_len) return false;
-            unsigned char lc = (unsigned char)line[pos];
-            unsigned char pc = (unsigned char)*p;
+            uint32_t lcp = 0, pcp = 0;
+            size_t lstep = utf8_decode_at(line, line_len, pos, &lcp);
+            size_t pstep = utf8_decode_at(pat, pat_len, p_off, &pcp);
             if (icase) {
-                if (tolower(lc) != tolower(pc)) return false;
+                if (cp_tolower(lcp) != cp_tolower(pcp)) return false;
             } else {
-                if (lc != pc) return false;
+                if (lcp != pcp) return false;
             }
-            pos++;
-            p++;
+            pos += lstep ? lstep : 1;
+            p_off += pstep ? pstep : 1;
         }
     }
     *out_end = pos;
@@ -7293,12 +7393,15 @@ static void editor_refresh_screen(void) {
         int inner_w = box_w - 2;
         int list_h = box_h - 3;
         if (list_h < 1) list_h = 1;
-        int cx_off = 1 + (int)(E.fm_cmd_active ? E.fm_cmd_len : E.fm_qlen);
+        int cx_off = 1 + (int)(E.fm_cmd_active
+            ? utf8_char_count(E.fm_cmd, E.fm_cmd_len)
+            : utf8_char_count(E.fm_query, E.fm_qlen));
         if (cx_off > inner_w - 1) cx_off = inner_w - 1;
         ab_printf(&ab, "\x1b[6 q\x1b[%d;%dH", top + 2 + list_h, left + 2 + cx_off);
     } else     if (E.mode == MODE_COMMAND || E.mode == MODE_SEARCH) {
-        if (E.mode == MODE_COMMAND) render_comp_popup(&ab, E.screen_rows, (int)E.cmd_len + 2);
-        ab_printf(&ab, "\x1b[6 q\x1b[%d;%zuH", E.screen_rows, E.cmd_len + 2);
+        size_t cmd_cols = utf8_char_count(E.cmd_buf, E.cmd_len);
+        if (E.mode == MODE_COMMAND) render_comp_popup(&ab, E.screen_rows, (int)cmd_cols + 2);
+        ab_printf(&ab, "\x1b[6 q\x1b[%d;%zuH", E.screen_rows, cmd_cols + 2);
     } else if (E.tree_open && E.tree_focused) {
         int ty = (int)(E.tree_sel - E.tree_off) + 1;
         if (ty < 1) ty = 1;
@@ -9232,12 +9335,13 @@ static void editor_process_keypress(void) {
                 help_find_match(0, 1);
             } else if (key == KEY_BACKSPACE || key == KEY_CTRL_H) {
                 if (E.help_qlen > 0) {
-                    E.help_query[--E.help_qlen] = '\0';
+                    E.help_qlen = utf8_prev(E.help_query, E.help_qlen);
+                    E.help_query[E.help_qlen] = '\0';
                     help_find_match(0, 1);
                 } else {
                     E.help_search_active = false;
                 }
-            } else if (key >= 32 && key < 127) {
+            } else if (key >= 32 && key < 256 && key != 127) {
                 if (E.help_qlen + 1 < sizeof(E.help_query)) {
                     E.help_query[E.help_qlen++] = (char)key;
                     E.help_query[E.help_qlen] = '\0';
