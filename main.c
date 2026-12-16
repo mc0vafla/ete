@@ -50,6 +50,7 @@ enum {
     KEY_CTRL_Q = 17,
     KEY_CTRL_R = 18,
     KEY_CTRL_T = 20,
+    KEY_CTRL_V = 22,
     KEY_CTRL_W = 23,
     KEY_CTRL_X = 24,
     KEY_CTRL_Z = 26,
@@ -78,6 +79,7 @@ typedef enum {
     MODE_INSERT,
     MODE_VISUAL,
     MODE_VISUAL_LINE,
+    MODE_VISUAL_BLOCK,
     MODE_COMMAND,
     MODE_SEARCH
 } EditorMode;
@@ -196,6 +198,11 @@ typedef struct {
     bool has_count2;
     size_t vis_row;
     size_t vis_col;
+    bool vblock_insert_active;
+    size_t vblock_ins_sr;
+    size_t vblock_ins_er;
+    size_t vblock_ins_vcol;
+    size_t vblock_ins_byte;
     WinNode *root;
     WinNode *cur_win;
     TabPage tabs[MAX_TABS];
@@ -2205,6 +2212,8 @@ static void visual_line_bounds(size_t *start_r, size_t *end_r) {
     }
 }
 
+static size_t line_byte_to_vcol(const Line *l, size_t byte_col);
+
 static void visual_char_bounds(size_t *sr, size_t *sc, size_t *er, size_t *ec) {
     size_t r1 = E.vis_row, c1 = E.vis_col;
     size_t r2 = E.cur_win->row, c2 = E.cur_win->col;
@@ -2213,6 +2222,62 @@ static void visual_char_bounds(size_t *sr, size_t *sc, size_t *er, size_t *ec) {
     } else {
         *sr = r2; *sc = c2; *er = r1; *ec = c1;
     }
+}
+
+static void visual_block_bounds(size_t *sr, size_t *er, size_t *svc, size_t *evc) {
+    Buffer *b = E.cur_win->buf;
+    size_t r1 = E.vis_row, r2 = E.cur_win->row;
+    *sr = (r1 <= r2) ? r1 : r2;
+    *er = (r1 <= r2) ? r2 : r1;
+    size_t vc1 = line_byte_to_vcol(&b->lines[r1], E.vis_col);
+    size_t vc2 = line_byte_to_vcol(&b->lines[r2], E.cur_win->col);
+    if (vc1 <= vc2) {
+        *svc = vc1; *evc = vc2;
+    } else {
+        *svc = vc2; *evc = vc1;
+    }
+}
+
+static void line_vcol_span(const Line *l, size_t svc, size_t evc, size_t *out_start, size_t *out_end) {
+    if (svc > evc) { size_t t = svc; svc = evc; evc = t; }
+    size_t vc = 0;
+    size_t bs = l->len;
+    size_t be = l->len;
+    bool started = false;
+    for (size_t i = 0; i < l->len; ) {
+        size_t next_i = utf8_next(l->data, l->len, i);
+        size_t adv = (l->data[i] == '\t') ? (TAB_WIDTH - (vc % TAB_WIDTH)) : 1;
+        size_t vc_end = vc + adv - 1;
+        if (vc_end >= svc && vc <= evc) {
+            if (!started) {
+                bs = i;
+                started = true;
+            }
+            be = next_i;
+        }
+        if (vc > evc) break;
+        vc += adv;
+        i = next_i;
+    }
+    if (!started) {
+        bs = l->len;
+        be = l->len;
+    }
+    *out_start = bs;
+    *out_end = be;
+}
+
+static size_t line_vcol_insert_pos(const Line *l, size_t target_vcol, size_t *out_vc) {
+    size_t vc = 0;
+    size_t i = 0;
+    while (i < l->len && vc < target_vcol) {
+        size_t next_i = utf8_next(l->data, l->len, i);
+        size_t adv = (l->data[i] == '\t') ? (TAB_WIDTH - (vc % TAB_WIDTH)) : 1;
+        vc += adv;
+        i = next_i;
+    }
+    if (out_vc) *out_vc = vc;
+    return i;
 }
 
 static void visual_move_lines(int delta) {
@@ -2662,6 +2727,40 @@ static void visual_paste_replace(int count) {
         b->edit_seq++;
         E.mode = MODE_NORMAL;
         clamp_cursor(w, MODE_NORMAL);
+    } else if (E.mode == MODE_VISUAL_BLOCK) {
+        size_t sr, er, svc, evc;
+        visual_block_bounds(&sr, &er, &svc, &evc);
+        if (er >= b->num_lines) er = b->num_lines - 1;
+        bool has_nl = (strchr(E.yank_buf, '\n') != NULL);
+        const char *p = E.yank_buf;
+        size_t first_bs = 0;
+        for (size_t r = sr; r <= er; r++) {
+            Line *l = &b->lines[r];
+            size_t bs = 0, be = 0;
+            line_vcol_span(l, svc, evc, &bs, &be);
+            if (r == sr) first_bs = bs;
+            if (be > bs) line_delete_range(l, bs, be - bs);
+            if (has_nl) {
+                if (p) {
+                    const char *nl = strchr(p, '\n');
+                    size_t seg_len = nl ? (size_t)(nl - p) : strlen(p);
+                    size_t ins_at = (bs <= l->len) ? bs : l->len;
+                    if (seg_len > 0) line_insert_bytes(l, ins_at, p, seg_len);
+                    p = nl ? (nl + 1) : NULL;
+                }
+            } else {
+                size_t ylen = strlen(E.yank_buf);
+                size_t ins_at = (bs <= l->len) ? bs : l->len;
+                if (ylen > 0) line_insert_bytes(l, ins_at, E.yank_buf, ylen);
+            }
+        }
+        w->row = sr;
+        w->col = first_bs;
+        w->pref_col = first_bs;
+        b->dirty = true;
+        b->edit_seq++;
+        E.mode = MODE_NORMAL;
+        clamp_cursor(w, MODE_NORMAL);
     }
 }
 
@@ -2721,7 +2820,7 @@ static void paste_clipboard_any_mode(void) {
         return;
     }
 
-    if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE) {
+    if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE || E.mode == MODE_VISUAL_BLOCK) {
         clear_pending();
         visual_paste_replace(1);
         return;
@@ -2750,6 +2849,25 @@ static void visual_yank_selection(void) {
         w->row = sr;
         w->col = sc;
         w->pref_col = sc;
+    } else if (E.mode == MODE_VISUAL_BLOCK) {
+        size_t sr, er, svc, evc;
+        visual_block_bounds(&sr, &er, &svc, &evc);
+        if (er >= b->num_lines) er = b->num_lines - 1;
+        ABuf ab = {0};
+        size_t first_bs = 0;
+        for (size_t r = sr; r <= er; r++) {
+            size_t bs = 0, be = 0;
+            line_vcol_span(&b->lines[r], svc, evc, &bs, &be);
+            if (r == sr) first_bs = bs;
+            if (be > bs) ab_append(&ab, b->lines[r].data + bs, be - bs);
+            if (r < er) ab_append(&ab, "\n", 1);
+        }
+        set_yank(ab.buf ? ab.buf : "", ab.len, false);
+        free(ab.buf);
+        w->row = sr;
+        w->col = first_bs;
+        w->pref_col = first_bs;
+        set_status(false, "%zu line%s block yanked", er - sr + 1, (er == sr) ? "" : "s");
     }
     E.mode = MODE_NORMAL;
     clamp_cursor(w, MODE_NORMAL);
@@ -2833,6 +2951,24 @@ static void visual_toggle_case(void) {
         w->row = sr;
         w->col = sc;
         w->pref_col = sc;
+    } else if (E.mode == MODE_VISUAL_BLOCK) {
+        size_t sr, er, svc, evc;
+        visual_block_bounds(&sr, &er, &svc, &evc);
+        if (er >= b->num_lines) er = b->num_lines - 1;
+        size_t first_bs = 0;
+        for (size_t r = sr; r <= er; r++) {
+            Line *l = &b->lines[r];
+            size_t bs = 0, be = 0;
+            line_vcol_span(l, svc, evc, &bs, &be);
+            if (r == sr) first_bs = bs;
+            size_t c = bs;
+            while (c < be && c < l->len) {
+                if (toggle_case_at(l, &c)) any = true;
+            }
+        }
+        w->row = sr;
+        w->col = first_bs;
+        w->pref_col = first_bs;
     }
     if (any) {
         b->dirty = true;
@@ -2845,6 +2981,7 @@ static void visual_toggle_case(void) {
 
 static void visual_delete_selection(void) {
     WinNode *w = E.cur_win;
+    Buffer *b = w->buf;
     if (E.mode == MODE_VISUAL_LINE) {
         size_t sr, er;
         visual_line_bounds(&sr, &er);
@@ -2853,6 +2990,28 @@ static void visual_delete_selection(void) {
         size_t sr, sc, er, ec;
         visual_char_bounds(&sr, &sc, &er, &ec);
         delete_char_range(w, sr, sc, er, ec, true);
+    } else if (E.mode == MODE_VISUAL_BLOCK) {
+        size_t sr, er, svc, evc;
+        visual_block_bounds(&sr, &er, &svc, &evc);
+        if (er >= b->num_lines) er = b->num_lines - 1;
+        size_t first_bs = 0;
+        bool changed = false;
+        for (size_t r = sr; r <= er; r++) {
+            size_t bs = 0, be = 0;
+            line_vcol_span(&b->lines[r], svc, evc, &bs, &be);
+            if (r == sr) first_bs = bs;
+            if (be > bs) {
+                line_delete_range(&b->lines[r], bs, be - bs);
+                changed = true;
+            }
+        }
+        if (changed) {
+            b->dirty = true;
+            b->edit_seq++;
+        }
+        w->row = sr;
+        w->col = first_bs;
+        w->pref_col = first_bs;
     }
     E.mode = MODE_NORMAL;
     clamp_cursor(w, MODE_NORMAL);
@@ -3172,6 +3331,10 @@ static void execute_substitute(const char *cmd, bool all_lines, bool default_glo
     size_t vis_sc = 0, vis_ec = 0;
     if (E.prev_mode == MODE_VISUAL_LINE) {
         visual_line_bounds(&r_start, &r_end);
+        if (r_end >= b->num_lines) r_end = b->num_lines - 1;
+    } else if (E.prev_mode == MODE_VISUAL_BLOCK) {
+        size_t svc = 0, evc = 0;
+        visual_block_bounds(&r_start, &r_end, &svc, &evc);
         if (r_end >= b->num_lines) r_end = b->num_lines - 1;
     } else if (E.prev_mode == MODE_VISUAL) {
         visual_char_bounds(&r_start, &vis_sc, &r_end, &vis_ec);
@@ -4459,6 +4622,17 @@ static bool is_cell_selected(const WinNode *w, size_t r, size_t c) {
         if (r == er) return c <= ec;
         return true;
     }
+    if (E.mode == MODE_VISUAL_BLOCK) {
+        size_t sr, er, svc, evc;
+        visual_block_bounds(&sr, &er, &svc, &evc);
+        if (r < sr || r > er) return false;
+        Line *l = &w->buf->lines[r];
+        if (c >= l->len) return false;
+        size_t vc = line_byte_to_vcol(l, c);
+        size_t adv = (l->data[c] == '\t') ? (TAB_WIDTH - (vc % TAB_WIDTH)) : 1;
+        size_t vc_end = vc + adv - 1;
+        return vc_end >= svc && vc <= evc;
+    }
     return false;
 }
 
@@ -4987,7 +5161,13 @@ static void render_window(ABuf *ab, WinNode *node) {
                 if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                 for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
             }
-            if (w == E.cur_win && E.mode == MODE_VISUAL_LINE && is_cell_selected(w, filerow, 0) && printed_cols == 0) {
+            bool vblock_empty_sel = false;
+            if (w == E.cur_win && E.mode == MODE_VISUAL_BLOCK && printed_cols == 0) {
+                size_t sr = 0, er = 0, svc = 0, evc = 0;
+                visual_block_bounds(&sr, &er, &svc, &evc);
+                if (filerow >= sr && filerow <= er && svc == 0) vblock_empty_sel = true;
+            }
+            if (w == E.cur_win && ((E.mode == MODE_VISUAL_LINE && is_cell_selected(w, filerow, 0) && printed_cols == 0) || vblock_empty_sel)) {
                 ab_append(ab, "\x1b[48;5;24;38;5;255m \x1b[0m", 24);
                 if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                 printed_cols = 1;
@@ -5020,6 +5200,7 @@ static void render_window(ABuf *ab, WinNode *node) {
             case MODE_INSERT: mstr = "INSERT"; mcol = "\x1b[48;5;35;38;5;231;1m"; break;
             case MODE_VISUAL: mstr = "VISUAL"; mcol = "\x1b[48;5;134;38;5;231;1m"; break;
             case MODE_VISUAL_LINE: mstr = "V-LINE"; mcol = "\x1b[48;5;134;38;5;231;1m"; break;
+            case MODE_VISUAL_BLOCK: mstr = "V-BLOCK"; mcol = "\x1b[48;5;134;38;5;231;1m"; break;
             case MODE_COMMAND: mstr = "COMMAND"; mcol = "\x1b[48;5;208;38;5;232;1m"; break;
             case MODE_SEARCH: mstr = "SEARCH"; mcol = "\x1b[48;5;208;38;5;232;1m"; break;
             default: mstr = "NORMAL"; mcol = "\x1b[48;5;63;38;5;231;1m"; break;
@@ -6069,8 +6250,9 @@ static const char *const help_lines[] = {
     "  Ctrl+N / Ctrl+P         Manual completion menu",
     "  Ctrl+T / Ctrl+Q         Marks menu / Force quit",
     "",
-    "=== VISUAL MODE (v / V) ===",
-    "  v / V                   Charwise / Linewise Visual mode",
+    "=== VISUAL MODE (v / V / Ctrl+V) ===",
+    "  v / V / Ctrl+V          Charwise / Linewise / Vertical Block Visual mode",
+    "  I / A (in V-Block)      Insert before / after block on all selected lines",
     "  gv                      Re-select last visual selection",
     "  d / x / c / s / y       Delete / change / yank selection",
     "  p / P / Ctrl+X          Replace selection with clipboard",
@@ -7515,7 +7697,7 @@ static void process_command_or_search_key(int key) {
     if (key == KEY_ESC || key == KEY_CTRL_C) {
         E.comp_open = false;
         restore_search_orig_pos();
-        E.mode = (E.prev_mode == MODE_VISUAL || E.prev_mode == MODE_VISUAL_LINE)
+        E.mode = (E.prev_mode == MODE_VISUAL || E.prev_mode == MODE_VISUAL_LINE || E.prev_mode == MODE_VISUAL_BLOCK)
                      ? E.prev_mode
                      : MODE_NORMAL;
         E.cmd_len = 0;
@@ -7833,7 +8015,7 @@ static void handle_mouse_event(void) {
                 E.cur_win = w;
                 size_t tr = 0, tc = 0;
                 mouse_coords_to_pos(w, mx, my, &tr, &tc);
-                if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE) {
+                if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE || E.mode == MODE_VISUAL_BLOCK) {
                     E.mode = MODE_NORMAL;
                 }
                 w->row = tr;
@@ -7910,6 +8092,30 @@ static void process_insert_key(int key) {
             break;
         case KEY_ESC:
             E.comp_open = false;
+            if (E.vblock_insert_active) {
+                E.vblock_insert_active = false;
+                if (w->row == E.vblock_ins_sr && w->col > E.vblock_ins_byte &&
+                    E.vblock_ins_er > E.vblock_ins_sr) {
+                    size_t ins_len = w->col - E.vblock_ins_byte;
+                    char *ins_txt = malloc(ins_len + 1);
+                    if (ins_txt) {
+                        memcpy(ins_txt, w->buf->lines[w->row].data + E.vblock_ins_byte, ins_len);
+                        ins_txt[ins_len] = '\0';
+                        size_t er = E.vblock_ins_er;
+                        if (er >= w->buf->num_lines) er = w->buf->num_lines - 1;
+                        for (size_t r = E.vblock_ins_sr + 1; r <= er; r++) {
+                            size_t vc_reached = 0;
+                            size_t pos = line_vcol_insert_pos(&w->buf->lines[r], E.vblock_ins_vcol, &vc_reached);
+                            if (vc_reached >= E.vblock_ins_vcol || E.vblock_ins_vcol == 0) {
+                                line_insert_bytes(&w->buf->lines[r], pos, ins_txt, ins_len);
+                            }
+                        }
+                        free(ins_txt);
+                        w->buf->dirty = true;
+                        w->buf->edit_seq++;
+                    }
+                }
+            }
             E.mode = MODE_NORMAL;
             if (w->col > 0) {
                 w->col = utf8_prev(w->buf->lines[w->row].data, w->col);
@@ -8439,7 +8645,7 @@ static void process_normal_or_visual_key(int key) {
     WinNode *w = E.cur_win;
     Buffer *b = w->buf;
 
-    if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE) {
+    if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE || E.mode == MODE_VISUAL_BLOCK) {
         b->has_last_vis = true;
         b->last_vis_mode = E.mode;
         b->last_vis_anchor_row = E.vis_row;
@@ -8607,6 +8813,11 @@ static void process_normal_or_visual_key(int key) {
                     visual_char_bounds(&sr, &sc, &er, &ec);
                     E.mode = MODE_NORMAL;
                     toggle_comment_lines(w, sr, er);
+                } else if (E.mode == MODE_VISUAL_BLOCK) {
+                    size_t sr, er, svc, evc;
+                    visual_block_bounds(&sr, &er, &svc, &evc);
+                    E.mode = MODE_NORMAL;
+                    toggle_comment_lines(w, sr, er);
                 } else {
                     int eff = (E.has_count1 ? E.count1 : 1) * (E.has_count2 ? E.count2 : 1);
                     size_t sr = w->row;
@@ -8684,7 +8895,7 @@ static void process_normal_or_visual_key(int key) {
 
     int eff_count = (E.has_count1 ? E.count1 : 1) * (E.has_count2 ? E.count2 : 1);
 
-    if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE) {
+    if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE || E.mode == MODE_VISUAL_BLOCK) {
         if (key == KEY_CTRL_J) {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
@@ -8987,6 +9198,18 @@ static void process_normal_or_visual_key(int key) {
                 E.mode = MODE_VISUAL_LINE;
             }
             break;
+        case KEY_CTRL_V:
+            clear_pending();
+            if (E.mode == MODE_VISUAL_BLOCK) {
+                E.mode = MODE_NORMAL;
+            } else {
+                if (E.mode == MODE_NORMAL) {
+                    E.vis_row = w->row;
+                    E.vis_col = w->col;
+                }
+                E.mode = MODE_VISUAL_BLOCK;
+            }
+            break;
 
         case 'i':
             clear_pending();
@@ -8996,11 +9219,24 @@ static void process_normal_or_visual_key(int key) {
         case 'I': {
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
-            Line *l = &b->lines[w->row];
-            size_t c = 0;
-            while (c < l->len && isspace((unsigned char)l->data[c])) c++;
-            w->col = c;
-            w->pref_col = c;
+            if (E.mode == MODE_VISUAL_BLOCK) {
+                size_t sr = 0, er = 0, svc = 0, evc = 0;
+                visual_block_bounds(&sr, &er, &svc, &evc);
+                w->row = sr;
+                w->col = line_vcol_insert_pos(&b->lines[sr], svc, NULL);
+                w->pref_col = w->col;
+                E.vblock_insert_active = true;
+                E.vblock_ins_sr = sr;
+                E.vblock_ins_er = er;
+                E.vblock_ins_vcol = svc;
+                E.vblock_ins_byte = w->col;
+            } else {
+                Line *l = &b->lines[w->row];
+                size_t c = 0;
+                while (c < l->len && isspace((unsigned char)l->data[c])) c++;
+                w->col = c;
+                w->pref_col = c;
+            }
             E.mode = MODE_INSERT;
             break;
         }
@@ -9018,8 +9254,23 @@ static void process_normal_or_visual_key(int key) {
         case 'A':
             clear_pending();
             buffer_push_undo(b, w->row, w->col);
-            w->col = b->lines[w->row].len;
-            w->pref_col = w->col;
+            if (E.mode == MODE_VISUAL_BLOCK) {
+                size_t sr = 0, er = 0, svc = 0, evc = 0;
+                visual_block_bounds(&sr, &er, &svc, &evc);
+                size_t bs = 0, be = 0;
+                line_vcol_span(&b->lines[sr], svc, evc, &bs, &be);
+                w->row = sr;
+                w->col = (be > bs) ? be : line_vcol_insert_pos(&b->lines[sr], evc + 1, NULL);
+                w->pref_col = w->col;
+                E.vblock_insert_active = true;
+                E.vblock_ins_sr = sr;
+                E.vblock_ins_er = er;
+                E.vblock_ins_vcol = evc + 1;
+                E.vblock_ins_byte = w->col;
+            } else {
+                w->col = b->lines[w->row].len;
+                w->pref_col = w->col;
+            }
             E.mode = MODE_INSERT;
             break;
         case 'o': {
@@ -9244,6 +9495,10 @@ static void process_normal_or_visual_key(int key) {
             } else if (E.mode == MODE_VISUAL) {
                 size_t sr, sc, er, ec;
                 visual_char_bounds(&sr, &sc, &er, &ec);
+                indent_lines_range(w, sr, er, is_indent, eff_count);
+            } else if (E.mode == MODE_VISUAL_BLOCK) {
+                size_t sr, er, svc, evc;
+                visual_block_bounds(&sr, &er, &svc, &evc);
                 indent_lines_range(w, sr, er, is_indent, eff_count);
             } else {
                 size_t sr = w->row;
