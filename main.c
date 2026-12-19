@@ -4462,7 +4462,7 @@ static const char *syntax_word_color(FileLang lang, const Line *l, size_t i, siz
     };
     static const char *es_bi[] = {
         "set","export","unset","env","echo","printf","test","alias","unalias",
-        "source","eval","exec","cd","z","pwd","exit","read","disown","set_color",
+        "source","include","eval","exec","cd","z","pwd","exit","read","disown","set_color",
         "functions","abbr","commandline","count","bind","binds","has","exists",
         "is_interactive","true","false","jobs","fg","bg","ls","lsd","clear",
         "history","type","which","help","prompt_pwd","fish_git_prompt",
@@ -6153,7 +6153,7 @@ static void comp_update_ex(size_t min_len) {
     const char *const *lang_kws = c_kws;
     static const char *es_comp_kws[] = {
         "fn","function","end","if","else","for","while","switch","case","return",
-        "set","export","unset","echo","test","alias","unalias","source","disown",
+        "set","export","unset","echo","test","alias","unalias","source","include","disown",
         "set_color","fish_git_prompt","prompt_pwd","functions","abbr","bind",
         "binds","commandline","count","has","exists","is_interactive","zoxide",
         "__zoxide_z",NULL
