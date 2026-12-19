@@ -4397,7 +4397,10 @@ static size_t compute_auto_indent(const Buffer *b, const Line *l, size_t upto, c
             line_starts_kw(trim, tlen, "else") || line_starts_kw(trim, tlen, "for") ||
             line_starts_kw(trim, tlen, "while") || line_starts_kw(trim, tlen, "switch") ||
             line_starts_kw(trim, tlen, "case") || line_starts_kw(trim, tlen, "begin")) {
-            if (!line_ends_kw(trim, tlen, "end")) inc = true;
+            if (!line_ends_kw(trim, tlen, "end") &&
+                !(lang == LANG_ES && (line_ends_kw(trim, tlen, "fi") || line_ends_kw(trim, tlen, "done")))) {
+                inc = true;
+            }
         }
     } else if (lang == LANG_SH) {
         if (line_ends_kw(trim, tlen, "then") || line_ends_kw(trim, tlen, "do") ||
@@ -4457,18 +4460,19 @@ static const char *syntax_word_color(FileLang lang, const Line *l, size_t i, siz
         "break","continue","return","and","or","not","begin",NULL
     };
     static const char *es_kws[] = {
-        "fn","function","end","if","else","for","in","while","switch","case",
-        "break","continue","return","and","or","not","begin",NULL
+        "fn","function","end","fi","if","then","else","for","in","while","do",
+        "done","switch","case","break","continue","return","and","or","not",
+        "begin",NULL
     };
     static const char *es_bi[] = {
         "set","export","unset","env","echo","printf","test","alias","unalias",
-        "source","include","eval","exec","cd","z","pwd","exit","read","disown","set_color",
-        "functions","abbr","commandline","count","bind","binds","has","exists",
-        "is_interactive","true","false","jobs","fg","bg","ls","lsd","clear",
-        "history","type","which","help","prompt_pwd","fish_git_prompt",
-        "fish_prompt","fish_right_prompt","fish_user_key_bindings","zoxide",
-        "__zoxide_z","doas","mkdir","rm","cp","mv","cat","chmod","chown","ln",
-        "find","grep","sed","awk",NULL
+        "source","include","eval","exec","cd","z","pwd","exit","read","check",
+        "disown","set_color","functions","abbr","commandline","count","bind",
+        "binds","has","exists","is_interactive","true","false","jobs","fg",
+        "bg","ls","lsd","clear","history","type","which","help","prompt_pwd",
+        "fish_git_prompt","fish_prompt","fish_right_prompt",
+        "fish_user_key_bindings","zoxide","__zoxide_z","doas","mkdir","rm",
+        "cp","mv","cat","chmod","chown","ln","find","grep","sed","awk",NULL
     };
     static const char *fish_bi[] = {
         "set","echo","printf","test","alias","source","eval","exec","cd","pwd",
@@ -4551,11 +4555,20 @@ static const char *syntax_color_at(FileLang lang, const Line *l, size_t i,
     if (*in_str) {
         if ((lang == LANG_FISH || lang == LANG_ES || lang == LANG_SH || lang == LANG_MAKE) &&
             *str_delim == '"' && l->data[i] == '$' && i + 1 < l->len &&
-            (isalpha((unsigned char)l->data[i + 1]) || l->data[i + 1] == '_' ||
-             l->data[i + 1] == '{' || l->data[i + 1] == '(')) {
+            (isalnum((unsigned char)l->data[i + 1]) || l->data[i + 1] == '_' ||
+             l->data[i + 1] == '{' || l->data[i + 1] == '(' ||
+             l->data[i + 1] == '?' || l->data[i + 1] == '$')) {
             size_t j = i + 1;
-            if (l->data[j] == '{') { while (j < l->len && l->data[j] != '}') j++; if (j < l->len) j++; }
-            else { while (j < l->len && (isalnum((unsigned char)l->data[j]) || l->data[j] == '_')) j++; }
+            if (l->data[j] == '{' || l->data[j] == '(') {
+                char close_c = (l->data[j] == '{') ? '}' : ')';
+                j++;
+                while (j < l->len && l->data[j] != close_c) j++;
+                if (j < l->len) j++;
+            } else if (l->data[j] == '?' || l->data[j] == '$') {
+                j++;
+            } else {
+                while (j < l->len && (isalnum((unsigned char)l->data[j]) || l->data[j] == '_')) j++;
+            }
             *tok_end = j;
             return "\x1b[38;5;81m";
         }
@@ -4610,7 +4623,8 @@ static const char *syntax_color_at(FileLang lang, const Line *l, size_t i,
             j++;
             while (j < l->len && l->data[j] != close_c) j++;
             if (j < l->len) j++;
-        } else if (j < l->len && (l->data[j] == '@' || l->data[j] == '<' || l->data[j] == '^' || l->data[j] == '*')) {
+        } else if (j < l->len && (l->data[j] == '@' || l->data[j] == '<' || l->data[j] == '^' ||
+                   l->data[j] == '*' || l->data[j] == '?' || l->data[j] == '$')) {
             j++;
         } else {
             while (j < l->len && (isalnum((unsigned char)l->data[j]) || l->data[j] == '_')) j++;
@@ -6152,11 +6166,14 @@ static void comp_update_ex(size_t min_len) {
     };
     const char *const *lang_kws = c_kws;
     static const char *es_comp_kws[] = {
-        "fn","function","end","if","else","for","while","switch","case","return",
-        "set","export","unset","echo","test","alias","unalias","source","include","disown",
-        "set_color","fish_git_prompt","prompt_pwd","functions","abbr","bind",
-        "binds","commandline","count","has","exists","is_interactive","zoxide",
-        "__zoxide_z",NULL
+        "fn","function","end","fi","if","then","else","for","in","while","do",
+        "done","switch","case","break","continue","return","and","or","not",
+        "begin","set","export","unset","env","echo","test","alias","unalias",
+        "source","include","cd","z","ls","pwd","exit","read","check","REPLY",
+        "history","clear","type","which","help","true","false","jobs","fg","bg",
+        "disown","set_color","fish_git_prompt","prompt_pwd","functions","abbr",
+        "bind","binds","commandline","count","has","exists","is_interactive",
+        "zoxide","__zoxide_z",NULL
     };
     if (lang == LANG_FISH) lang_kws = fish_kws;
     else if (lang == LANG_ES) lang_kws = es_comp_kws;
