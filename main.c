@@ -5011,6 +5011,34 @@ static size_t line_wrap_rows(const Line *l, int text_cols) {
     return wrow + 1;
 }
 
+static void scroll_win_up(WinNode *w, int steps) {
+    int text_rows = w->height - 1;
+    if (text_rows < 1) text_rows = 1;
+    int gw = gutter_width(w->buf);
+    int text_cols = w->width - gw;
+    if (text_cols < 1) text_cols = 1;
+
+    while (steps-- > 0 && w->row_off > 0) {
+        w->row_off--;
+        w->sub_row_off = 0;
+
+        while (w->row > w->row_off) {
+            size_t cwrow = 0;
+            int cwcol = 0;
+            line_pos_to_wrap_coords(&w->buf->lines[w->row], w->col, text_cols, &cwrow, &cwcol);
+            size_t y_dist = cwrow;
+            for (size_t r = w->row_off; r < w->row; r++) {
+                y_dist += line_wrap_rows(&w->buf->lines[r], text_cols);
+                if (y_dist >= (size_t)text_rows) break;
+            }
+            if (y_dist < (size_t)text_rows) break;
+            w->row--;
+            w->col = w->pref_col;
+            clamp_cursor(w, E.mode);
+        }
+    }
+}
+
 static void scroll_window(WinNode *w, EditorMode mode) {
     (void)mode;
     int text_rows = w->height - 1;
@@ -8095,16 +8123,8 @@ static void handle_mouse_event(void) {
             return;
         }
         WinNode *w = E.cur_win;
-        int text_rows = w->height - 1;
-        if (text_rows < 1) text_rows = 1;
         if (btn == 64) {
-            for (int i = 0; i < 3 && w->row_off > 0; i++) {
-                w->row_off--;
-                if (w->row >= w->row_off + (size_t)text_rows) {
-                    w->row = w->row_off + (size_t)text_rows - 1;
-                    clamp_cursor(w, E.mode);
-                }
-            }
+            scroll_win_up(w, 3);
         } else {
             for (int i = 0; i < 3 && w->row_off + 1 < w->buf->num_lines; i++) {
                 w->row_off++;
@@ -9290,20 +9310,10 @@ static void process_normal_or_visual_key(int key) {
             clear_pending();
             break;
         }
-        case BIND_SCROLL_UP: {
-            int step = eff_count;
-            int text_rows = w->height - 1;
-            if (text_rows < 1) text_rows = 1;
-            while (step-- > 0 && w->row_off > 0) {
-                w->row_off--;
-                if (w->row >= w->row_off + (size_t)text_rows) {
-                    w->row = w->row_off + (size_t)text_rows - 1;
-                    clamp_cursor(w, E.mode);
-                }
-            }
+        case BIND_SCROLL_UP:
+            scroll_win_up(w, eff_count);
             clear_pending();
             break;
-        }
 
         case 'w':
             for (int i = 0; i < eff_count; i++) {
