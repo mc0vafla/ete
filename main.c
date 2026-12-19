@@ -4307,6 +4307,7 @@ typedef enum {
     LANG_GENERIC = 0,
     LANG_C,
     LANG_FISH,
+    LANG_ES,
     LANG_SH,
     LANG_MAKE,
     LANG_PY,
@@ -4331,6 +4332,7 @@ static FileLang detect_buf_lang(const Buffer *b) {
         strcasecmp(dot, ".cpp") == 0 || strcasecmp(dot, ".hpp") == 0 ||
         strcasecmp(dot, ".cc") == 0 || strcasecmp(dot, ".cxx") == 0) return LANG_C;
     if (strcasecmp(dot, ".fish") == 0) return LANG_FISH;
+    if (strcasecmp(dot, ".es") == 0) return LANG_ES;
     if (strcasecmp(dot, ".sh") == 0 || strcasecmp(dot, ".bash") == 0 ||
         strcasecmp(dot, ".zsh") == 0 || strcasecmp(dot, ".ksh") == 0) return LANG_SH;
     if (strcasecmp(dot, ".mk") == 0) return LANG_MAKE;
@@ -4390,8 +4392,8 @@ static size_t compute_auto_indent(const Buffer *b, const Line *l, size_t upto, c
         inc = true;
     } else if (lang == LANG_PY || lang == LANG_DATA) {
         if (last_ch == ':') inc = true;
-    } else if (lang == LANG_FISH) {
-        if (line_starts_kw(trim, tlen, "function") || line_starts_kw(trim, tlen, "if") ||
+    } else if (lang == LANG_FISH || lang == LANG_ES) {
+        if (line_starts_kw(trim, tlen, "fn") || line_starts_kw(trim, tlen, "function") || line_starts_kw(trim, tlen, "if") ||
             line_starts_kw(trim, tlen, "else") || line_starts_kw(trim, tlen, "for") ||
             line_starts_kw(trim, tlen, "while") || line_starts_kw(trim, tlen, "switch") ||
             line_starts_kw(trim, tlen, "case") || line_starts_kw(trim, tlen, "begin")) {
@@ -4454,6 +4456,20 @@ static const char *syntax_word_color(FileLang lang, const Line *l, size_t i, siz
         "function","end","if","else","for","in","while","switch","case",
         "break","continue","return","and","or","not","begin",NULL
     };
+    static const char *es_kws[] = {
+        "fn","function","end","if","else","for","in","while","switch","case",
+        "break","continue","return","and","or","not","begin",NULL
+    };
+    static const char *es_bi[] = {
+        "set","export","unset","env","echo","printf","test","alias","unalias",
+        "source","eval","exec","cd","z","pwd","exit","read","disown","set_color",
+        "functions","abbr","commandline","count","bind","binds","has","exists",
+        "is_interactive","true","false","jobs","fg","bg","ls","lsd","clear",
+        "history","type","which","help","prompt_pwd","fish_git_prompt",
+        "fish_prompt","fish_right_prompt","fish_user_key_bindings","zoxide",
+        "__zoxide_z","doas","mkdir","rm","cp","mv","cat","chmod","chown","ln",
+        "find","grep","sed","awk",NULL
+    };
     static const char *fish_bi[] = {
         "set","echo","printf","test","alias","source","eval","exec","cd","pwd",
         "exit","read","disown","fish_add_path","set_color","command","builtin",
@@ -4494,6 +4510,9 @@ static const char *syntax_word_color(FileLang lang, const Line *l, size_t i, siz
     if (lang == LANG_FISH) {
         if (word_in_list(w, len, fish_kws)) return "\x1b[38;5;141;1m";
         if (word_in_list(w, len, fish_bi)) return "\x1b[38;5;75m";
+    } else if (lang == LANG_ES) {
+        if (word_in_list(w, len, es_kws)) return "\x1b[38;5;141;1m";
+        if (word_in_list(w, len, es_bi)) return "\x1b[38;5;75m";
     } else if (lang == LANG_SH) {
         if (word_in_list(w, len, sh_kws)) return "\x1b[38;5;141;1m";
         if (word_in_list(w, len, fish_bi)) return "\x1b[38;5;75m";
@@ -4530,7 +4549,7 @@ static const char *syntax_color_at(FileLang lang, const Line *l, size_t i,
     if (*in_cmt) return "\x1b[38;5;244;3m";
 
     if (*in_str) {
-        if ((lang == LANG_FISH || lang == LANG_SH || lang == LANG_MAKE) &&
+        if ((lang == LANG_FISH || lang == LANG_ES || lang == LANG_SH || lang == LANG_MAKE) &&
             *str_delim == '"' && l->data[i] == '$' && i + 1 < l->len &&
             (isalpha((unsigned char)l->data[i + 1]) || l->data[i + 1] == '_' ||
              l->data[i + 1] == '{' || l->data[i + 1] == '(')) {
@@ -4551,7 +4570,7 @@ static const char *syntax_color_at(FileLang lang, const Line *l, size_t i,
 
     if (i < *tok_end) return NULL;
 
-    if (lang == LANG_FISH || lang == LANG_SH || lang == LANG_MAKE ||
+    if (lang == LANG_FISH || lang == LANG_ES || lang == LANG_SH || lang == LANG_MAKE ||
         lang == LANG_PY || lang == LANG_DATA) {
         if (l->data[i] == '#') {
             *in_cmt = true;
@@ -4584,7 +4603,7 @@ static const char *syntax_color_at(FileLang lang, const Line *l, size_t i,
         return "\x1b[38;5;114m";
     }
 
-    if ((lang == LANG_FISH || lang == LANG_SH || lang == LANG_MAKE) && l->data[i] == '$') {
+    if ((lang == LANG_FISH || lang == LANG_ES || lang == LANG_SH || lang == LANG_MAKE) && l->data[i] == '$') {
         size_t j = i + 1;
         if (j < l->len && (l->data[j] == '{' || l->data[j] == '(')) {
             char close_c = (l->data[j] == '{') ? '}' : ')';
@@ -4600,7 +4619,7 @@ static const char *syntax_color_at(FileLang lang, const Line *l, size_t i,
         return "\x1b[38;5;81m";
     }
 
-    if ((lang == LANG_FISH || lang == LANG_SH) && l->data[i] == '-' &&
+    if ((lang == LANG_FISH || lang == LANG_ES || lang == LANG_SH) && l->data[i] == '-' &&
         (i == 0 || isspace((unsigned char)l->data[i - 1])) &&
         i + 1 < l->len && (isalpha((unsigned char)l->data[i + 1]) || l->data[i + 1] == '-')) {
         size_t j = i + 1;
@@ -6035,7 +6054,7 @@ static void term_render(ABuf *ab) {
 
 static bool comp_char_ok(FileLang lang, unsigned char c) {
     if (isalnum(c) || c == '_') return true;
-    if ((lang == LANG_FISH || lang == LANG_SH || lang == LANG_MAKE) && c == '-') return true;
+    if ((lang == LANG_FISH || lang == LANG_ES || lang == LANG_SH || lang == LANG_MAKE) && c == '-') return true;
     return false;
 }
 
@@ -6132,7 +6151,15 @@ static void comp_update_ex(size_t min_len) {
         "sorted","print","True","False","None","self",NULL
     };
     const char *const *lang_kws = c_kws;
+    static const char *es_comp_kws[] = {
+        "fn","function","end","if","else","for","while","switch","case","return",
+        "set","export","unset","echo","test","alias","unalias","source","disown",
+        "set_color","fish_git_prompt","prompt_pwd","functions","abbr","bind",
+        "binds","commandline","count","has","exists","is_interactive","zoxide",
+        "__zoxide_z",NULL
+    };
     if (lang == LANG_FISH) lang_kws = fish_kws;
+    else if (lang == LANG_ES) lang_kws = es_comp_kws;
     else if (lang == LANG_SH) lang_kws = sh_kws;
     else if (lang == LANG_MAKE) lang_kws = make_kws;
     else if (lang == LANG_PY) lang_kws = py_kws;
@@ -8551,7 +8578,7 @@ static void get_comment_syntax(const Buffer *b, const char **prefix, const char 
         *suffix = "";
         return;
     }
-    if (lang == LANG_PY || lang == LANG_SH || lang == LANG_FISH || lang == LANG_MAKE) {
+    if (lang == LANG_PY || lang == LANG_SH || lang == LANG_FISH || lang == LANG_ES || lang == LANG_MAKE) {
         *prefix = "# ";
         *suffix = "";
         return;
