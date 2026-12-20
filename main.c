@@ -2186,6 +2186,9 @@ static void move_up(WinNode *w, EditorMode mode) {
         w->row--;
         w->col = w->pref_col;
         clamp_cursor(w, mode);
+    } else {
+        w->col = 0;
+        w->pref_col = 0;
     }
 }
 
@@ -2194,6 +2197,9 @@ static void move_down(WinNode *w, EditorMode mode) {
         w->row++;
         w->col = w->pref_col;
         clamp_cursor(w, mode);
+    } else {
+        w->col = max_col_for_mode(&w->buf->lines[w->row], mode);
+        w->pref_col = w->col;
     }
 }
 
@@ -2491,10 +2497,20 @@ static void move_paragraph(WinNode *w, bool forward) {
     Buffer *b = w->buf;
     size_t r = w->row;
     if (forward) {
+        if (r + 1 >= b->num_lines) {
+            w->col = max_col_for_mode(&b->lines[r], E.mode);
+            w->pref_col = w->col;
+            return;
+        }
         while (r + 1 < b->num_lines && is_blank_line(&b->lines[r])) r++;
         while (r + 1 < b->num_lines && !is_blank_line(&b->lines[r])) r++;
     } else {
-        if (r > 0) r--;
+        if (r == 0) {
+            w->col = 0;
+            w->pref_col = 0;
+            return;
+        }
+        r--;
         while (r > 0 && is_blank_line(&b->lines[r])) r--;
         while (r > 0 && !is_blank_line(&b->lines[r - 1])) r--;
         if (r > 0 && is_blank_line(&b->lines[r - 1])) r--;
@@ -8997,9 +9013,16 @@ static void process_normal_or_visual_key(int key) {
         if (mp == '[' || mp == ']') {
             if (key == mp) {
                 size_t sr = w->row, sc = w->col;
-                w->row = (mp == '[') ? 0 : (b->num_lines - 1);
-                w->col = 0;
-                w->pref_col = 0;
+                if (mp == '[') {
+                    w->row = 0;
+                    w->col = 0;
+                } else if (w->row + 1 >= b->num_lines) {
+                    w->col = max_col_for_mode(&b->lines[w->row], E.mode);
+                } else {
+                    w->row = b->num_lines - 1;
+                    w->col = 0;
+                }
+                w->pref_col = w->col;
                 clamp_cursor(w, E.mode);
                 if (E.op_char) {
                     apply_op_motion(w, E.op_char, sr, sc, true, true, true);
@@ -9295,9 +9318,13 @@ static void process_normal_or_visual_key(int key) {
             int cnt = E.has_count2 ? E.count2 : (E.has_count1 ? E.count1 : 0);
             size_t target = (has_cnt && cnt >= 1) ? (size_t)(cnt - 1) : (b->num_lines - 1);
             if (target >= b->num_lines) target = b->num_lines - 1;
-            w->row = target;
-            w->col = 0;
-            w->pref_col = 0;
+            if (!has_cnt && w->row + 1 >= b->num_lines) {
+                w->col = max_col_for_mode(&b->lines[w->row], E.mode);
+            } else {
+                w->row = target;
+                w->col = 0;
+            }
+            w->pref_col = w->col;
             clamp_cursor(w, E.mode);
             apply_op_motion(w, E.op_char, sr, sc, true, true, true);
             clear_pending();
@@ -9307,7 +9334,12 @@ static void process_normal_or_visual_key(int key) {
             E.motion_prefix = BIND_PREFIX_G;
             break;
         case 'H':
-            w->row = w->row_off;
+            if (w->row == 0 && w->row_off == 0) {
+                w->col = 0;
+                w->pref_col = 0;
+            } else {
+                w->row = w->row_off;
+            }
             clamp_cursor(w, E.mode);
             apply_op_motion(w, E.op_char, sr, sc, true, true, true);
             clear_pending();
@@ -9326,7 +9358,12 @@ static void process_normal_or_visual_key(int key) {
             int text_rows = w->height - 1;
             size_t bot = w->row_off + (size_t)(text_rows > 0 ? text_rows - 1 : 0);
             if (bot >= b->num_lines) bot = b->num_lines - 1;
-            w->row = bot;
+            if (bot + 1 >= b->num_lines && w->row == bot) {
+                w->col = max_col_for_mode(&b->lines[w->row], E.mode);
+                w->pref_col = w->col;
+            } else {
+                w->row = bot;
+            }
             clamp_cursor(w, E.mode);
             apply_op_motion(w, E.op_char, sr, sc, true, true, true);
             clear_pending();
@@ -9344,18 +9381,29 @@ static void process_normal_or_visual_key(int key) {
             break;
         case BIND_SCROLL_DOWN: {
             int step = eff_count;
+            bool scrolled = false;
             while (step-- > 0 && w->row_off + 1 < b->num_lines) {
                 w->row_off++;
+                scrolled = true;
                 if (w->row < w->row_off) {
                     w->row = w->row_off;
                     clamp_cursor(w, E.mode);
                 }
             }
+            if (!scrolled && w->row + 1 >= b->num_lines) {
+                w->col = max_col_for_mode(&b->lines[w->row], E.mode);
+                w->pref_col = w->col;
+            }
             clear_pending();
             break;
         }
         case BIND_SCROLL_UP:
-            scroll_win_up(w, eff_count);
+            if (w->row_off == 0 && w->row == 0) {
+                w->col = 0;
+                w->pref_col = 0;
+            } else {
+                scroll_win_up(w, eff_count);
+            }
             clear_pending();
             break;
 
