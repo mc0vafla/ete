@@ -673,21 +673,39 @@ static bool is_word_char(unsigned char c) {
     return isalnum(c) || c == '_' || c >= 0x80;
 }
 
-static void ab_append(ABuf *ab, const char *s, size_t len) {
-    if (ab->len + len + 1 > ab->cap) {
+static void ab_reserve(ABuf *ab, size_t extra) {
+    size_t need = ab->len + extra + 1;
+    if (need > ab->cap) {
         size_t ncap = ab->cap ? ab->cap * 2 : 4096;
-        while (ncap < ab->len + len + 1) ncap *= 2;
+        while (ncap < need) ncap *= 2;
         char *nb = realloc(ab->buf, ncap);
         if (!nb) die("realloc");
         ab->buf = nb;
         ab->cap = ncap;
     }
-    memcpy(ab->buf + ab->len, s, len);
+}
+
+static void ab_append(ABuf *ab, const char *s, size_t len) {
+    if (len == 0) return;
+    if (ab->len + len + 1 > ab->cap) ab_reserve(ab, len);
+    if (len == 1) {
+        ab->buf[ab->len] = s[0];
+    } else {
+        memcpy(ab->buf + ab->len, s, len);
+    }
     ab->len += len;
     ab->buf[ab->len] = '\0';
 }
 
-static void ab_str(ABuf *ab, const char *s) {
+static inline void ab_append_spaces(ABuf *ab, size_t count) {
+    if (count == 0) return;
+    if (ab->len + count + 1 > ab->cap) ab_reserve(ab, count);
+    memset(ab->buf + ab->len, ' ', count);
+    ab->len += count;
+    ab->buf[ab->len] = '\0';
+}
+
+static inline void ab_str(ABuf *ab, const char *s) {
     ab_append(ab, s, strlen(s));
 }
 
@@ -2061,7 +2079,7 @@ static void render_tabline(ABuf *ab, int ed_left, int ed_cols) {
         used += llen;
     }
     ab_str(ab, "\x1b[48;5;235m");
-    for (int k = used; k < ed_cols; k++) ab_append(ab, " ", 1);
+    if ((ed_cols) > (used)) ab_append_spaces(ab, (size_t)((ed_cols) - (used)));
     ab_str(ab, "\x1b[0m");
 }
 
@@ -3228,7 +3246,6 @@ static void insert_char_at_cursor(int c) {
     w->buf->dirty = true; w->buf->edit_seq++;
 }
 
-
 static size_t compute_base_indent(const Line *l, size_t upto, char *out, size_t cap);
 static size_t compute_auto_indent(const Buffer *b, const Line *l, size_t upto, char *out, size_t cap);
 
@@ -3375,51 +3392,114 @@ static bool pat_is_icase(const char *pat) {
     return true;
 }
 
-static bool match_pat_at(const char *line, size_t line_len, size_t pos,
-                         const char *pat, bool icase, size_t *out_end) {
-    size_t pat_len = strlen(pat);
+static inline unsigned char ascii_lower_byte(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static bool match_pat_at_n(const char *line, size_t line_len, size_t pos,
+                           const char *pat, size_t pat_len, bool icase, size_t *out_end) {
     size_t p_off = 0;
     while (p_off < pat_len) {
-        if (pat[p_off] == '\\' && p_off + 1 < pat_len && pat[p_off + 1] == ',') {
+        unsigned char pch = (unsigned char)pat[p_off];
+        if (pch == '\\' && p_off + 1 < pat_len && pat[p_off + 1] == ',') {
             if (pos >= line_len || line[pos] != ',') return false;
             pos++;
             p_off += 2;
-        } else if (pat[p_off] == ',') {
+        } else if (pch == ',') {
             if (pos >= line_len) return false;
             pos = utf8_next(line, line_len, pos);
             p_off++;
         } else {
             if (pos >= line_len) return false;
-            uint32_t lcp = 0, pcp = 0;
-            size_t lstep = utf8_decode_at(line, line_len, pos, &lcp);
-            size_t pstep = utf8_decode_at(pat, pat_len, p_off, &pcp);
-            if (icase) {
-                if (cp_tolower(lcp) != cp_tolower(pcp)) return false;
+            unsigned char lch = (unsigned char)line[pos];
+            if (lch < 0x80 && pch < 0x80) {
+                if (icase) {
+                    if (ascii_lower_byte(lch) != ascii_lower_byte(pch)) return false;
+                } else {
+                    if (lch != pch) return false;
+                }
+                pos++;
+                p_off++;
             } else {
-                if (lcp != pcp) return false;
+                uint32_t lcp = 0, pcp = 0;
+                size_t lstep = utf8_decode_at(line, line_len, pos, &lcp);
+                size_t pstep = utf8_decode_at(pat, pat_len, p_off, &pcp);
+                if (icase) {
+                    if (cp_tolower(lcp) != cp_tolower(pcp)) return false;
+                } else {
+                    if (lcp != pcp) return false;
+                }
+                pos += lstep ? lstep : 1;
+                p_off += pstep ? pstep : 1;
             }
-            pos += lstep ? lstep : 1;
-            p_off += pstep ? pstep : 1;
         }
     }
     *out_end = pos;
     return true;
 }
 
-static bool find_in_line(const char *line, size_t start_off, const char *pat,
-                         bool icase, size_t *out_start, size_t *out_end) {
-    if (!pat || !pat[0]) return false;
-    size_t len = strlen(line);
+static bool find_in_line_n(const char *line, size_t len, size_t start_off,
+                           const char *pat, size_t pat_len, bool icase,
+                           size_t *out_start, size_t *out_end) {
+    if (!pat || pat_len == 0) return false;
+    bool simple_ascii = true;
+    for (size_t i = 0; i < pat_len; i++) {
+        unsigned char c = (unsigned char)pat[i];
+        if (c >= 0x80 || c == ',' || c == '\\') {
+            simple_ascii = false;
+            break;
+        }
+    }
+    if (simple_ascii) {
+        if (start_off + pat_len > len) return false;
+        size_t max_pos = len - pat_len;
+        if (!icase) {
+            unsigned char p0 = (unsigned char)pat[0];
+            for (size_t pos = start_off; pos <= max_pos; pos++) {
+                if ((unsigned char)line[pos] == p0 &&
+                    (pat_len == 1 || memcmp(line + pos + 1, pat + 1, pat_len - 1) == 0)) {
+                    *out_start = pos;
+                    *out_end = pos + pat_len;
+                    return true;
+                }
+            }
+        } else {
+            unsigned char p0 = ascii_lower_byte((unsigned char)pat[0]);
+            for (size_t pos = start_off; pos <= max_pos; pos++) {
+                if (ascii_lower_byte((unsigned char)line[pos]) != p0) continue;
+                bool ok = true;
+                for (size_t k = 1; k < pat_len; k++) {
+                    if (ascii_lower_byte((unsigned char)line[pos + k]) !=
+                        ascii_lower_byte((unsigned char)pat[k])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    *out_start = pos;
+                    *out_end = pos + pat_len;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     for (size_t pos = start_off; pos <= len; pos++) {
+        if (pos < len && (((unsigned char)line[pos] & 0xC0) == 0x80)) continue;
         size_t end = 0;
-        if (match_pat_at(line, len, pos, pat, icase, &end)) {
+        if (match_pat_at_n(line, len, pos, pat, pat_len, icase, &end)) {
             *out_start = pos;
             *out_end = end;
             return true;
         }
-        if (pos < len && (((unsigned char)line[pos] & 0xC0) == 0x80)) continue;
     }
     return false;
+}
+
+static bool find_in_line(const char *line, size_t start_off, const char *pat,
+                         bool icase, size_t *out_start, size_t *out_end) {
+    if (!pat || !pat[0]) return false;
+    return find_in_line_n(line, strlen(line), start_off, pat, strlen(pat), icase, out_start, out_end);
 }
 
 static void perform_search(const char *pat, bool forward) {
@@ -3430,6 +3510,8 @@ static void perform_search(const char *pat, bool forward) {
 
     size_t start_r = w->row;
     size_t total = b->num_lines;
+    size_t pat_len = strlen(pat);
+    bool icase = pat_is_icase(pat);
 
     if (forward) {
         for (size_t step = 0; step <= total; step++) {
@@ -3438,7 +3520,7 @@ static void perform_search(const char *pat, bool forward) {
             size_t off = (step == 0) ? utf8_next(l->data, l->len, w->col) : 0;
             if (off <= l->len) {
                 size_t ms, me;
-                if (find_in_line(l->data, off, pat, pat_is_icase(pat), &ms, &me)) {
+                if (find_in_line_n(l->data, l->len, off, pat, pat_len, icase, &ms, &me)) {
                     w->row = r;
                     w->col = ms;
                     w->pref_col = ms;
@@ -3457,7 +3539,7 @@ static void perform_search(const char *pat, bool forward) {
             size_t best_s = 0;
             bool found = false;
             size_t ms, me;
-            while (off <= limit && find_in_line(l->data, off, pat, pat_is_icase(pat), &ms, &me)) {
+            while (off <= limit && find_in_line_n(l->data, l->len, off, pat, pat_len, icase, &ms, &me)) {
                 if (ms >= limit) break;
                 best_s = ms;
                 found = true;
@@ -3609,7 +3691,6 @@ static void execute_substitute(const char *cmd, bool all_lines, bool default_glo
             free(nb.buf);
         }
     }
-
 
     if (total_subs > 0) {
         b->dirty = true; b->edit_seq++;
@@ -3914,7 +3995,6 @@ static void lsp_ensure_for_buffer(Buffer *b) {
     lsp_start(srv);
 }
 
-
 static bool json_find_int(const char *s, const char *key, long *out) {
     char pat[64];
     snprintf(pat, sizeof(pat), "\"%s\":", key);
@@ -4189,7 +4269,6 @@ static void execute_shell_cmd(const char *cmd) {
     E.cmd_out_open = true;
 }
 
-
 static void tree_rebuild(void);
 static void open_file_in_current_win(const char *raw_path) {
     if (!raw_path || !raw_path[0] || !E.cur_win) return;
@@ -4378,7 +4457,6 @@ static FileLang detect_buf_lang(const Buffer *b) {
     return LANG_GENERIC;
 }
 
-
 static bool line_starts_kw(const char *s, size_t len, const char *kw) {
     size_t klen = strlen(kw);
     if (len < klen || memcmp(s, kw, klen) != 0) return false;
@@ -4458,10 +4536,12 @@ static size_t compute_auto_indent(const Buffer *b, const Line *l, size_t upto, c
     return base_len;
 }
 
-
 static bool word_in_list(const char *s, size_t len, const char *const *list) {
+    if (len == 0) return false;
+    char c0 = s[0];
     for (int i = 0; list[i]; i++) {
-        if (strlen(list[i]) == len && memcmp(s, list[i], len) == 0) return true;
+        const char *w = list[i];
+        if (w[0] == c0 && strlen(w) == len && memcmp(s, w, len) == 0) return true;
     }
     return false;
 }
@@ -4982,7 +5062,7 @@ static void line_pos_to_wrap_coords(const Line *l, size_t byte_col, int text_col
         }
         size_t cend = 0;
         int cr = 0, cg = 0, cb = 0;
-        if (swatch_at == (size_t)-1 && color_literal_at(l, i, &cend, &cr, &cg, &cb)) {
+        if (swatch_at == (size_t)-1 && (l->data[i] == '#' || l->data[i] == 'r' || l->data[i] == 'R') && color_literal_at(l, i, &cend, &cr, &cg, &cb)) {
             swatch_at = cend;
         }
         if (l->data[i] == '\t') {
@@ -5034,7 +5114,7 @@ static size_t line_wrap_rows(const Line *l, int text_cols) {
         }
         size_t cend = 0;
         int cr = 0, cg = 0, cb = 0;
-        if (swatch_at == (size_t)-1 && color_literal_at(l, i, &cend, &cr, &cg, &cb)) {
+        if (swatch_at == (size_t)-1 && (l->data[i] == '#' || l->data[i] == 'r' || l->data[i] == 'R') && color_literal_at(l, i, &cend, &cr, &cg, &cb)) {
             swatch_at = cend;
         }
         if (l->data[i] == '\t') {
@@ -5171,6 +5251,22 @@ static void render_window(ABuf *ab, WinNode *node) {
     int text_cols = w->width - gw;
     if (text_cols < 1) text_cols = 1;
 
+    char hl_pat[512];
+    bool hl_re_mode = false;
+    bool has_hl = false;
+    size_t hl_pat_len = 0;
+    bool hl_icase = true;
+    if (w == E.cur_win) {
+        get_active_highlight_pattern(hl_pat, sizeof(hl_pat), &hl_re_mode);
+        (void)hl_re_mode;
+        if (hl_pat[0] != '\0') {
+            has_hl = true;
+            hl_pat_len = strlen(hl_pat);
+            hl_icase = pat_is_icase(hl_pat);
+        }
+    }
+    FileLang lang = detect_buf_lang(b);
+
     int y = 0;
     size_t filerow = w->row_off;
     size_t skip_sub = w->sub_row_off;
@@ -5178,7 +5274,7 @@ static void render_window(ABuf *ab, WinNode *node) {
         if (filerow >= b->num_lines) {
             ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
             ab_append(ab, "\x1b[38;5;60m~", 12);
-            for (int k = 1; k < w->width; k++) ab_append(ab, " ", 1);
+            if (w->width > 1) ab_append_spaces(ab, (size_t)(w->width - 1));
             ab_append(ab, "\x1b[0m", 4);
             y++;
             filerow++;
@@ -5186,17 +5282,12 @@ static void render_window(ABuf *ab, WinNode *node) {
         }
 
         Line *l = &b->lines[filerow];
-        char hl_pat[512];
-        bool hl_re_mode = false;
-        get_active_highlight_pattern(hl_pat, sizeof(hl_pat), &hl_re_mode);
-        (void)hl_re_mode;
-        bool has_hl = (w == E.cur_win && hl_pat[0] != '\0');
         size_t hl_spans[64][2];
         int hl_count = 0;
         if (has_hl) {
             size_t hoff = 0, ms = 0, me = 0;
             while (hoff <= l->len && hl_count < 64 &&
-                   find_in_line(l->data, hoff, hl_pat, pat_is_icase(hl_pat), &ms, &me)) {
+                   find_in_line_n(l->data, l->len, hoff, hl_pat, hl_pat_len, hl_icase, &ms, &me)) {
                 if (me > ms) {
                     hl_spans[hl_count][0] = ms;
                     hl_spans[hl_count][1] = me;
@@ -5216,13 +5307,13 @@ static void render_window(ABuf *ab, WinNode *node) {
         int printed_cols = 0;
         size_t vcol = 0;
         size_t i = 0;
-        FileLang lang = detect_buf_lang(b);
         bool in_sel = false;
         bool in_str = false;
         char str_delim = 0;
         bool in_cmt = false;
         size_t tok_end = 0;
         const char *cur_col = NULL;
+        size_t cur_col_len = 0;
         bool row_started = false;
         size_t swatch_at = (size_t)-1;
         int sw_r = 0, sw_g = 0, sw_b = 0;
@@ -5263,7 +5354,7 @@ static void render_window(ABuf *ab, WinNode *node) {
                         if (!row_started) {
                             ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
                             if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
-                            for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
+                            if ((gw) > 0) ab_append_spaces(ab, (size_t)(gw));
                             row_started = true;
                         }
                         if (in_sel) {
@@ -5286,7 +5377,7 @@ static void render_window(ABuf *ab, WinNode *node) {
             if (swatch_at == (size_t)-1) {
                 size_t cend = 0;
                 int cr = 0, cg = 0, cb = 0;
-                if (color_literal_at(l, i, &cend, &cr, &cg, &cb)) {
+                if ((l->data[i] == '#' || l->data[i] == 'r' || l->data[i] == 'R') && color_literal_at(l, i, &cend, &cr, &cg, &cb)) {
                     swatch_at = cend;
                     sw_r = cr; sw_g = cg; sw_b = cb;
                 }
@@ -5297,10 +5388,10 @@ static void render_window(ABuf *ab, WinNode *node) {
                 if (i >= hl_spans[h][0] && i < hl_spans[h][1]) { hl = true; break; }
             }
             size_t next_i = utf8_next(l->data, l->len, i);
-            if (i >= tok_end && !in_str && !in_cmt) cur_col = NULL;
+            if (i >= tok_end && !in_str && !in_cmt) { cur_col = NULL; cur_col_len = 0; }
             const char *scol = syntax_color_at(lang, l, i, &in_str, &str_delim, &in_cmt, &tok_end);
-            if (scol) cur_col = scol;
-            else if (in_str && i >= tok_end) cur_col = "\x1b[38;5;114m";
+            if (scol) { cur_col = scol; cur_col_len = strlen(scol); }
+            else if (in_str && i >= tok_end) { cur_col = "\x1b[38;5;114m"; cur_col_len = 11; }
 
             if (l->data[i] == '\t') {
                 size_t adv = TAB_WIDTH - (vcol % TAB_WIDTH);
@@ -5320,7 +5411,7 @@ static void render_window(ABuf *ab, WinNode *node) {
                         if (!row_started) {
                             ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
                             if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
-                            for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
+                            if ((gw) > 0) ab_append_spaces(ab, (size_t)(gw));
                             row_started = true;
                         }
                         if (sel && !in_sel) { ab_append(ab, "\x1b[48;5;24;38;5;255m", 19); in_sel = true; }
@@ -5355,7 +5446,7 @@ static void render_window(ABuf *ab, WinNode *node) {
                     if (!row_started) {
                         ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
                         if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
-                        for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
+                        if ((gw) > 0) ab_append_spaces(ab, (size_t)(gw));
                         row_started = true;
                     }
                     if (sel && !in_sel) { ab_append(ab, "\x1b[48;5;24;38;5;255m", 19); in_sel = true; }
@@ -5365,7 +5456,7 @@ static void render_window(ABuf *ab, WinNode *node) {
                         in_sel = false;
                     }
                     if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
-                    else if (!sel && cur_col) ab_append(ab, cur_col, strlen(cur_col));
+                    else if (!sel && cur_col) ab_append(ab, cur_col, cur_col_len);
                     if (next_i - i == 1 && (((unsigned char)l->data[i] < 0x20) || (unsigned char)l->data[i] == 0x7f)) {
                         ab_append(ab, ".", 1);
                     } else {
@@ -5399,7 +5490,7 @@ static void render_window(ABuf *ab, WinNode *node) {
                     if (!row_started) {
                         ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
                         if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
-                        for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
+                        if ((gw) > 0) ab_append_spaces(ab, (size_t)(gw));
                         row_started = true;
                     }
                     if (in_sel) {
@@ -5421,7 +5512,7 @@ static void render_window(ABuf *ab, WinNode *node) {
             if (!row_started) {
                 ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
                 if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
-                for (int g = 0; g < gw; g++) ab_append(ab, " ", 1);
+                if ((gw) > 0) ab_append_spaces(ab, (size_t)(gw));
             }
             bool vblock_empty_sel = false;
             if (w == E.cur_win && E.mode == MODE_VISUAL_BLOCK && printed_cols == 0) {
@@ -5492,12 +5583,12 @@ static void render_window(ABuf *ab, WinNode *node) {
     int used = mlen + (flen > 0 ? flen : 0);
     int pad = w->width - used - rlen;
     if (pad > 0) {
-        for (int k = 0; k < pad; k++) ab_append(ab, " ", 1);
+        if ((pad) > 0) ab_append_spaces(ab, (size_t)(pad));
         const char *rcol = active_ed ? "\x1b[0;38;5;222m" : "\x1b[0;38;5;245m";
         ab_append(ab, rcol, strlen(rcol));
         ab_append(ab, right_st, (size_t)rlen);
     } else {
-        for (int k = used; k < w->width; k++) ab_append(ab, " ", 1);
+        if ((w->width) > (used)) ab_append_spaces(ab, (size_t)((w->width) - (used)));
     }
     ab_append(ab, "\x1b[0m", 4);
 }
@@ -6088,7 +6179,7 @@ static void term_render(ABuf *ab) {
     ab_append(ab, mcol, strlen(mcol));
     ab_append(ab, lbl, (size_t)llen);
     ab_append(ab, "\x1b[48;5;236;38;5;250m", 20);
-    for (int k = llen; k < E.term_cols; k++) ab_append(ab, " ", 1);
+    if ((E.term_cols) > (llen)) ab_append_spaces(ab, (size_t)((E.term_cols) - (llen)));
     ab_append(ab, "\x1b[0m", 4);
 }
 
@@ -6133,6 +6224,8 @@ static void comp_update_ex(size_t min_len) {
         lsp_request_pos("textDocument/completion", &E.lsp_comp_id);
     }
 
+    unsigned char p0 = (unsigned char)prefix[0];
+    unsigned char p0_low = ascii_lower_byte(p0);
     int cnt = 0;
     for (int pass = 0; pass < 2 && cnt < 16; pass++) {
         for (size_t bi = 0; bi < E.num_buffers && cnt < 16; bi++) {
@@ -6141,14 +6234,15 @@ static void comp_update_ex(size_t min_len) {
                 Line *bl = &sb->lines[r];
                 size_t i = 0;
                 while (i < bl->len && cnt < 16) {
-                    if (isalpha((unsigned char)bl->data[i]) || bl->data[i] == '_') {
+                    unsigned char ch = (unsigned char)bl->data[i];
+                    if (isalpha(ch) || ch == '_') {
                         size_t j = i;
                         while (j < bl->len && comp_char_ok(lang, (unsigned char)bl->data[j])) j++;
                         size_t wlen = j - i;
                         if (!(sb == w->buf && r == w->row && i == start) && wlen > plen && wlen < 63) {
                             bool match = (pass == 0)
-                                ? (memcmp(bl->data + i, prefix, plen) == 0)
-                                : (strncasecmp(bl->data + i, prefix, plen) == 0);
+                                ? (ch == p0 && (plen == 1 || memcmp(bl->data + i, prefix, plen) == 0))
+                                : (ascii_lower_byte(ch) == p0_low && (plen == 1 || strncasecmp(bl->data + i, prefix, plen) == 0));
                             if (match) {
                                 char cand[64];
                                 memcpy(cand, bl->data + i, wlen);
@@ -6217,7 +6311,6 @@ static void comp_update_ex(size_t min_len) {
     E.comp_sel = 0;
     E.comp_open = (cnt > 0);
 }
-
 
 static int cmp_str_ptr(const void *a, const void *b) {
     int c = strcasecmp(*(const char *const *)a, *(const char *const *)b);
@@ -6457,7 +6550,6 @@ static void render_cmd_out_panel(ABuf *ab) {
     }
     ab_str(ab, "\xe2\x95\xaf\x1b[0m");
 }
-
 
 static const char *const help_lines[] = {
     "=== NAVIGATION ===",
@@ -6922,14 +7014,14 @@ static void render_fm_panel(ABuf *ab) {
                 ab_append(ab, namebuf, (size_t)nlen);
             }
             int pad = inner_w - nlen - szlen - 1;
-            for (int k = 0; k < pad; k++) ab_append(ab, " ", 1);
+            if ((pad) > 0) ab_append_spaces(ab, (size_t)(pad));
             ab_str(ab, "\x1b[38;5;244m");
             ab_append(ab, szbuf, (size_t)szlen);
             ab_append(ab, " ", 1);
             ab_str(ab, "\x1b[0m");
         } else {
             ab_str(ab, "\x1b[48;5;235m");
-            for (int k = 0; k < inner_w; k++) ab_append(ab, " ", 1);
+            if ((inner_w) > 0) ab_append_spaces(ab, (size_t)(inner_w));
             ab_str(ab, "\x1b[0m");
         }
         ab_str(ab, "\x1b[48;5;235;38;5;212;1m\xe2\x94\x82\x1b[0m");
@@ -6954,7 +7046,7 @@ static void render_fm_panel(ABuf *ab) {
     int flen = (int)strlen(foot);
     if (flen > inner_w) flen = inner_w;
     if (flen > 0) ab_append(ab, foot, (size_t)flen);
-    for (int k = flen; k < inner_w; k++) ab_append(ab, " ", 1);
+    if ((inner_w) > (flen)) ab_append_spaces(ab, (size_t)((inner_w) - (flen)));
     ab_str(ab, "\x1b[0m\x1b[48;5;235;38;5;212;1m\xe2\x94\x82\x1b[0m");
 
     ab_printf(ab, "\x1b[%d;%dH\x1b[48;5;235;38;5;212;1m\xe2\x95\xb0", foot_y + 1, left + 1);
@@ -7160,10 +7252,10 @@ static void render_help_panel(ABuf *ab) {
                 ab_append(ab, line, (size_t)len);
             }
             ab_str(ab, "\x1b[48;5;235m");
-            for (int c = len; c < inner_w; c++) ab_append(ab, " ", 1);
+            if ((inner_w) > (len)) ab_append_spaces(ab, (size_t)((inner_w) - (len)));
         } else {
             ab_str(ab, "\x1b[48;5;235m");
-            for (int c = 0; c < inner_w; c++) ab_append(ab, " ", 1);
+            if ((inner_w) > 0) ab_append_spaces(ab, (size_t)(inner_w));
         }
         ab_str(ab, "\x1b[48;5;235;38;5;220;1m\xe2\x94\x82\x1b[0m");
     }
@@ -7679,7 +7771,7 @@ static void tree_render(ABuf *ab) {
             }
             ab_str(ab, "\x1b[0m");
         } else {
-            for (int k = 0; k < E.tree_width; k++) ab_append(ab, " ", 1);
+            if ((E.tree_width) > 0) ab_append_spaces(ab, (size_t)(E.tree_width));
         }
         ab_str(ab, "\x1b[38;5;175m\xe2\x94\x82\x1b[0m");
     }
@@ -7692,7 +7784,7 @@ static void tree_render(ABuf *ab) {
     ab_str(ab, mcol);
     ab_append(ab, lbl, (size_t)llen);
     ab_str(ab, "\x1b[48;5;236;38;5;250m");
-    for (int k = llen; k < E.tree_width; k++) ab_append(ab, " ", 1);
+    if ((E.tree_width) > (llen)) ab_append_spaces(ab, (size_t)((E.tree_width) - (llen)));
     ab_str(ab, "\x1b[0m\x1b[38;5;175m\xe2\x94\x82\x1b[0m");
 }
 
@@ -8337,7 +8429,6 @@ static char autopair_close_for(const Line *l, size_t col, char open_ch) {
     }
 }
 
-
 static void process_insert_key(int key) {
     WinNode *w = E.cur_win;
     switch (key) {
@@ -8614,7 +8705,6 @@ static void apply_op_motion(WinNode *w, int op, size_t sr, size_t sc,
     }
 }
 
-
 static void get_comment_syntax(const Buffer *b, const char **prefix, const char **suffix) {
     *prefix = "// ";
     *suffix = "";
@@ -8728,7 +8818,6 @@ static size_t trim_len_ws(const char *s, size_t len) {
     while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
     return len;
 }
-
 
 static void indent_lines_range(WinNode *w, size_t sr, size_t er, bool indent, int count) {
     Buffer *b = w->buf;
