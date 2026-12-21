@@ -1095,6 +1095,15 @@ static void buffer_insert_line(Buffer *b, size_t at, const char *s, size_t len) 
     b->edit_seq++;
 }
 
+static void buffer_ensure_trailing_empty_line(Buffer *b) {
+    if (!b || b->read_only) return;
+    if (b->num_lines == 0 || b->lines[b->num_lines - 1].len > 0) {
+        unsigned long saved_seq = b->edit_seq;
+        buffer_insert_line(b, b->num_lines, "", 0);
+        if (!b->dirty) b->edit_seq = saved_seq;
+    }
+}
+
 static void buffer_delete_line(Buffer *b, size_t at) {
     if (at >= b->num_lines) return;
     free(b->lines[at].data);
@@ -1806,6 +1815,7 @@ static void buffer_load_file(Buffer *b, const char *filename) {
     undo_clear_redo(b);
     b->dirty = false;
     buffer_load_undo(b);
+    buffer_ensure_trailing_empty_line(b);
     buffer_load_marks(b);
     buffer_init_git_head(b);
     buffer_update_git(b);
@@ -7801,6 +7811,9 @@ static void tree_process_key(int key) {
 
 static void editor_refresh_screen(void) {
     update_window_size();
+    for (size_t bi = 0; bi < E.num_buffers; bi++) {
+        buffer_ensure_trailing_empty_line(E.buffers[bi]);
+    }
     if (E.cur_win && E.cur_win->buf->git_in_repo && E.cur_win->buf->git_seq != E.cur_win->buf->edit_seq) {
         buffer_update_git(E.cur_win->buf);
     }
