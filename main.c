@@ -3853,8 +3853,6 @@ static void lsp_stop(void) {
         E.lsp_to_fd = -1;
         E.lsp_from_fd = -1;
         E.lsp_pid = -1;
-    E.term_fd = -1;
-    E.term_pid = -1;
         E.lsp_active = false;
         E.lsp_num_diags = 0;
         free(E.lsp_rx);
@@ -5749,7 +5747,7 @@ static void term_exec_csi(char final_ch) {
     int p2 = (np >= 2 && p[1] > 0) ? p[1] : 1;
 
     if (prefix == '>' && final_ch == 'c' && E.term_fd >= 0) {
-        ssize_t r = write(E.term_fd, "\x1b[>0;10;1c", 11);
+        ssize_t r = write(E.term_fd, "\x1b[>0;10;1c", 10);
         (void)r;
         return;
     }
@@ -6088,6 +6086,12 @@ static void term_toggle_right(void) {
         return;
     }
     if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGTTIN, SIG_DFL);
+        signal(SIGTTOU, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
         setsid();
         int slave = open(sname, O_RDWR);
         if (slave < 0) _exit(127);
@@ -6103,14 +6107,15 @@ static void term_toggle_right(void) {
         get_file_dir(E.cur_win->buf->filename, fdir, sizeof(fdir));
         if (fdir[0]) { int r = chdir(fdir); (void)r; }
         const char *sh = getenv("SHELL");
-        if (!sh || !sh[0]) sh = "/bin/sh";
+        if (!sh || !sh[0] || access(sh, X_OK) != 0) sh = "/bin/sh";
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
         setenv("NVIM", "ete", 1);
-        execl(sh, sh, "-i", NULL);
+        execl(sh, sh, "-i", (char *)NULL);
         _exit(127);
     }
 
+    fcntl(master, F_SETFD, FD_CLOEXEC);
     fcntl(master, F_SETFL, O_NONBLOCK);
     struct winsize ws = { (unsigned short)th, (unsigned short)tw, 0, 0 };
     ioctl(master, TIOCSWINSZ, &ws);
@@ -6128,16 +6133,34 @@ static void term_toggle_right(void) {
 static void term_poll(void) {
     if (!E.term_open || E.term_fd < 0) return;
     char buf[8192];
-    ssize_t n;
+    ssize_t n = 0;
+    bool eof_or_err = false;
     int budget = 8;
-    while (budget-- > 0 && (n = read(E.term_fd, buf, sizeof(buf))) > 0) {
-        term_feed(buf, (size_t)n);
+    while (budget-- > 0) {
+        n = read(E.term_fd, buf, sizeof(buf));
+        if (n > 0) {
+            term_feed(buf, (size_t)n);
+        } else if (n == 0) {
+            eof_or_err = true;
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            eof_or_err = true;
+            break;
+        }
     }
-    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+    if (eof_or_err) {
         int st = 0;
         if (waitpid(E.term_pid, &st, WNOHANG) > 0) {
             term_close();
-            set_status(false, "Terminal exited");
+            if (WIFEXITED(st) && WEXITSTATUS(st) != 0) {
+                set_status(true, "Terminal exited (%d)", WEXITSTATUS(st));
+            } else {
+                set_status(false, "Terminal exited");
+            }
         }
     }
 }
