@@ -6111,7 +6111,7 @@ static void term_toggle_right(void) {
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
         setenv("NVIM", "ete", 1);
-        execl(sh, sh, "-i", (char *)NULL);
+        execl(sh, sh, (char *)NULL);
         _exit(127);
     }
 
@@ -6155,10 +6155,13 @@ static void term_poll(void) {
     if (eof_or_err) {
         int st = 0;
         if (waitpid(E.term_pid, &st, WNOHANG) > 0) {
-            term_close();
             if (WIFEXITED(st) && WEXITSTATUS(st) != 0) {
-                set_status(true, "Terminal exited (%d)", WEXITSTATUS(st));
+                if (E.term_fd >= 0) close(E.term_fd);
+                E.term_fd = -1;
+                E.term_pid = -1;
+                set_status(true, "Terminal exited (%d) - press Ctrl+D to close", WEXITSTATUS(st));
             } else {
+                term_close();
                 set_status(false, "Terminal exited");
             }
         }
