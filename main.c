@@ -10206,9 +10206,28 @@ int main(int argc, char **argv) {
     layout_load_cache();
 
     Buffer *b = buffer_create();
-    if (argc >= 2 && argv[1][0]) {
+    int arg_start = 1;
+    if (argc >= 3 && strcmp(argv[1], "--") == 0) arg_start = 2;
+    if (argc > arg_start && argv[arg_start][0]) {
         char fpath[PATH_MAX];
-        decode_file_arg(argv[1], fpath, sizeof(fpath));
+        decode_file_arg(argv[arg_start], fpath, sizeof(fpath));
+        if (argc > arg_start + 1 && access(fpath, F_OK) != 0) {
+            char joined[PATH_MAX];
+            size_t pos = 0;
+            for (int i = arg_start; i < argc && pos + 1 < sizeof(joined); i++) {
+                if (i > arg_start && pos + 1 < sizeof(joined)) joined[pos++] = ' ';
+                size_t len = strlen(argv[i]);
+                if (pos + len >= sizeof(joined)) len = sizeof(joined) - 1 - pos;
+                memcpy(joined + pos, argv[i], len);
+                pos += len;
+            }
+            joined[pos] = '\0';
+            char jpath[PATH_MAX];
+            decode_file_arg(joined, jpath, sizeof(jpath));
+            if (jpath[0]) {
+                memcpy(fpath, jpath, strlen(jpath) + 1);
+            }
+        }
         if (fpath[0]) buffer_load_file(b, fpath);
     }
     E.root = win_create_leaf(b);
