@@ -3465,7 +3465,7 @@ static void tab_switch(int idx) {
     E.root = E.tabs[idx].root;
     E.cur_win = E.tabs[idx].cur_win;
     if (E.cur_win && E.cur_win->buf) {
-        if (E.cur_win->buf->num_marks == 0) E.mc_active = false;
+        if (E.cur_win->buf->num_mc_marks == 0) E.mc_active = false;
         lsp_ensure_for_buffer(E.cur_win->buf);
     }
 }
@@ -5767,7 +5767,7 @@ static void open_file_in_current_win(const char *raw_path) {
     E.cur_win->row_off = 0;
     E.cur_win->col_off = 0;
     E.cur_win->sub_row_off = 0;
-    if (found->num_marks == 0) E.mc_active = false;
+    if (found->num_mc_marks == 0) E.mc_active = false;
     gc_unused_buffers();
     lsp_ensure_for_buffer(found);
 }
@@ -6376,7 +6376,7 @@ static int gutter_width(const Buffer *b) {
 
 static bool is_cell_selected(const WinNode *w, size_t r, size_t c) {
     if (w != E.cur_win) return false;
-    if (E.mc_active && w->buf && w->buf->num_marks > 0 &&
+    if (E.mc_active && w->buf && w->buf->num_mc_marks > 0 &&
         (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE || E.mode == MODE_VISUAL_BLOCK)) {
         Buffer *b = w->buf;
         for (size_t i = 0; i < b->num_mc_marks; i++) {
@@ -10004,10 +10004,10 @@ static void process_insert_key(int key) {
             break;
         case BIND_MODE_NORMAL:
             E.comp_open = false;
-            if (E.mc_active && w->buf->num_marks > 0) {
-                for (size_t i = 0; i < w->buf->num_marks; i++) {
-                    if (w->buf->marks[i].row < w->buf->num_lines && w->buf->marks[i].col > 0) {
-                        w->buf->marks[i].col = utf8_prev(w->buf->lines[w->buf->marks[i].row].data, w->buf->marks[i].col);
+            if (E.mc_active && w->buf->num_mc_marks > 0) {
+                for (size_t i = 0; i < w->buf->num_mc_marks; i++) {
+                    if (w->buf->mc_marks[i].row < w->buf->num_lines && w->buf->mc_marks[i].col > 0) {
+                        w->buf->mc_marks[i].col = utf8_prev(w->buf->lines[w->buf->mc_marks[i].row].data, w->buf->mc_marks[i].col);
                     }
                 }
                 mc_clamp_and_dedup(w->buf, MODE_NORMAL);
@@ -10070,7 +10070,7 @@ static void process_insert_key(int key) {
             break;
         case BIND_INS_LEFT:
         case KEY_ARROW_LEFT:
-            if (E.mc_active && w->buf->num_marks > 0) {
+            if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_move_all(w->buf, 'h', MODE_INSERT);
                 mc_sync_primary(w);
             } else {
@@ -10081,7 +10081,7 @@ static void process_insert_key(int key) {
         case BIND_INS_DOWN:
         case KEY_ARROW_DOWN:
             if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + 1) % E.comp_count;
-            else if (E.mc_active && w->buf->num_marks > 0) {
+            else if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_move_all(w->buf, 'j', MODE_INSERT);
                 mc_sync_primary(w);
             } else move_down(w, MODE_INSERT);
@@ -10089,7 +10089,7 @@ static void process_insert_key(int key) {
         case BIND_INS_UP:
         case KEY_ARROW_UP:
             if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + E.comp_count - 1) % E.comp_count;
-            else if (E.mc_active && w->buf->num_marks > 0) {
+            else if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_move_all(w->buf, 'k', MODE_INSERT);
                 mc_sync_primary(w);
             } else move_up(w, MODE_INSERT);
@@ -10097,7 +10097,7 @@ static void process_insert_key(int key) {
         case BIND_INS_RIGHT_OR_ACCEPT:
             if (E.comp_open && E.comp_count > 0) {
                 comp_accept();
-            } else if (E.mc_active && w->buf->num_marks > 0) {
+            } else if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_move_all(w->buf, 'l', MODE_INSERT);
                 mc_sync_primary(w);
             } else {
@@ -10106,7 +10106,7 @@ static void process_insert_key(int key) {
             }
             break;
         case KEY_ARROW_RIGHT:
-            if (E.mc_active && w->buf->num_marks > 0) {
+            if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_move_all(w->buf, 'l', MODE_INSERT);
                 mc_sync_primary(w);
             } else {
@@ -10115,7 +10115,7 @@ static void process_insert_key(int key) {
             }
             break;
         case KEY_HOME:
-            if (E.mc_active && w->buf->num_marks > 0) {
+            if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_move_all(w->buf, '0', MODE_INSERT);
                 mc_sync_primary(w);
             } else {
@@ -10125,7 +10125,7 @@ static void process_insert_key(int key) {
             }
             break;
         case KEY_END:
-            if (E.mc_active && w->buf->num_marks > 0) {
+            if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_move_all(w->buf, '$', MODE_INSERT);
                 mc_sync_primary(w);
             } else {
@@ -10136,13 +10136,13 @@ static void process_insert_key(int key) {
             break;
         case KEY_ENTER:
             if (E.comp_open && E.comp_count > 0) comp_accept();
-            else if (E.mc_active && w->buf->num_marks > 0) {
+            else if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_insert_newline(w->buf);
                 mc_sync_primary(w);
             } else insert_newline_at_cursor();
             break;
         case KEY_BACKSPACE:
-            if (E.mc_active && w->buf->num_marks > 0) {
+            if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_backspace(w->buf);
                 mc_sync_primary(w);
             } else {
@@ -10151,7 +10151,7 @@ static void process_insert_key(int key) {
             }
             break;
         case KEY_DEL: {
-            if (E.mc_active && w->buf->num_marks > 0) {
+            if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_delete_forward(w->buf);
                 mc_sync_primary(w);
                 break;
@@ -10171,7 +10171,7 @@ static void process_insert_key(int key) {
             break;
         }
         case BIND_INS_DEL_WORD_BACK:
-            if (E.mc_active && w->buf->num_marks > 0) {
+            if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_delete_word_back(w->buf);
                 mc_sync_primary(w);
             } else {
@@ -10180,7 +10180,7 @@ static void process_insert_key(int key) {
             }
             break;
         case BIND_INS_DEL_WORD_FWD:
-            if (E.mc_active && w->buf->num_marks > 0) {
+            if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_delete_word_forward(w->buf);
                 mc_sync_primary(w);
             } else {
@@ -10202,7 +10202,7 @@ static void process_insert_key(int key) {
             break;
         case KEY_TAB:
             if (E.comp_open && E.comp_count > 0) comp_accept();
-            else if (E.mc_active && w->buf->num_marks > 0) {
+            else if (E.mc_active && w->buf->num_mc_marks > 0) {
                 mc_insert_bytes(w->buf, "\t", 1);
                 mc_sync_primary(w);
             } else insert_char_at_cursor('\t');
@@ -10212,7 +10212,7 @@ static void process_insert_key(int key) {
                 char u8[5];
                 size_t ulen = encode_utf8_cp((uint32_t)(key - KEY_UNICODE_BASE), u8);
                 if (ulen > 0) {
-                    if (E.mc_active && w->buf->num_marks > 0) {
+                    if (E.mc_active && w->buf->num_mc_marks > 0) {
                         mc_insert_bytes(w->buf, u8, ulen);
                         mc_sync_primary(w);
                     } else {
@@ -10225,7 +10225,7 @@ static void process_insert_key(int key) {
                     }
                 }
             } else if (key >= 32 && key < 256 && key != 127) {
-                if (E.mc_active && w->buf->num_marks > 0) {
+                if (E.mc_active && w->buf->num_mc_marks > 0) {
                     char ch = (char)key;
                     mc_insert_bytes(w->buf, &ch, 1);
                     mc_sync_primary(w);
