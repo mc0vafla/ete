@@ -277,6 +277,14 @@ typedef struct {
 } UndoLine;
 
 typedef struct {
+    size_t row;
+    size_t col;
+    int64_t created_at;
+    size_t vis_row;
+    size_t vis_col;
+} Mark;
+
+typedef struct {
     char *blob;
     size_t blob_len;
     UndoLine *lines;
@@ -284,15 +292,9 @@ typedef struct {
     size_t row;
     size_t col;
     bool dirty;
+    Mark *mc_marks;
+    size_t num_mc_marks;
 } UndoState;
-
-typedef struct {
-    size_t row;
-    size_t col;
-    int64_t created_at;
-    size_t vis_row;
-    size_t vis_col;
-} Mark;
 
 typedef struct {
     Line *lines;
@@ -1147,14 +1149,17 @@ static void buffer_delete_line(Buffer *b, size_t at) {
 static void undo_state_free(UndoState *st) {
     free(st->blob);
     free(st->lines);
+    free(st->mc_marks);
     st->blob = NULL;
     st->blob_len = 0;
     st->lines = NULL;
     st->num_lines = 0;
+    st->mc_marks = NULL;
+    st->num_mc_marks = 0;
 }
 
 static size_t undo_state_bytes(const UndoState *st) {
-    return sizeof(UndoState) + st->blob_len + st->num_lines * sizeof(UndoLine);
+    return sizeof(UndoState) + st->blob_len + st->num_lines * sizeof(UndoLine) + st->num_mc_marks * sizeof(Mark);
 }
 
 static void undo_enforce_budget(Buffer *b) {
@@ -1199,7 +1204,19 @@ static void undo_capture(const Buffer *b, size_t row, size_t col, UndoState *out
     out->row = row;
     out->col = col;
     out->dirty = b->dirty;
+    if (E.mc_active && b->num_mc_marks > 0) {
+        out->mc_marks = malloc(b->num_mc_marks * sizeof(Mark));
+        if (!out->mc_marks) die("malloc");
+        memcpy(out->mc_marks, b->mc_marks, b->num_mc_marks * sizeof(Mark));
+        out->num_mc_marks = b->num_mc_marks;
+    } else {
+        out->mc_marks = NULL;
+        out->num_mc_marks = 0;
+    }
 }
+
+static void mc_clamp_and_dedup(Buffer *b, EditorMode mode);
+static void mc_sync_primary(WinNode *w);
 
 static void undo_restore(Buffer *b, WinNode *w, const UndoState *st) {
     for (size_t i = st->num_lines; i < b->num_lines; i++) {
@@ -1231,6 +1248,25 @@ static void undo_restore(Buffer *b, WinNode *w, const UndoState *st) {
     w->row = st->row;
     w->col = st->col;
     w->pref_col = st->col;
+    if (E.mc_active) {
+        if (st->mc_marks && st->num_mc_marks > 0) {
+            if (st->num_mc_marks > b->cap_mc_marks) {
+                size_t ncap = st->num_mc_marks + 16;
+                Mark *nm = realloc(b->mc_marks, ncap * sizeof(Mark));
+                if (!nm) die("realloc");
+                b->mc_marks = nm;
+                b->cap_mc_marks = ncap;
+            }
+            memcpy(b->mc_marks, st->mc_marks, st->num_mc_marks * sizeof(Mark));
+            b->num_mc_marks = st->num_mc_marks;
+        }
+        if (b->num_mc_marks > 0) {
+            mc_clamp_and_dedup(b, E.mode);
+            mc_sync_primary(w);
+        } else {
+            E.mc_active = false;
+        }
+    }
 }
 
 static void buffer_push_undo(Buffer *b, size_t row, size_t col) {
@@ -6928,7 +6964,8 @@ static void render_window(ABuf *ab, WinNode *node) {
                             ab_append(ab, " ", 1);
                             if (mc_blk || mc_mk || (!sel && hl)) {
                                 ab_append(ab, "\x1b[0m", 4);
-                                if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                                if (in_sel) ab_append(ab, "\x1b[48;5;24;38;5;255m", 19);
+                                else if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                             }
                         }
                     }
@@ -6981,7 +7018,8 @@ static void render_window(ABuf *ab, WinNode *node) {
                         }
                         if (mc_blk || mc_bar || mc_mk || (!sel && (hl || cur_col))) {
                             ab_append(ab, "\x1b[0m", 4);
-                            if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                            if (in_sel) ab_append(ab, "\x1b[48;5;24;38;5;255m", 19);
+                            else if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                         }
                     }
                 }
