@@ -316,6 +316,9 @@ typedef struct {
     Mark *marks;
     size_t num_marks;
     size_t cap_marks;
+    Mark *mc_marks;
+    size_t num_mc_marks;
+    size_t cap_mc_marks;
     bool has_last_vis;
     EditorMode last_vis_mode;
     size_t last_vis_anchor_row;
@@ -1040,16 +1043,14 @@ static void line_delete_range(Line *l, size_t at, size_t count) {
 
 static void undo_state_free(UndoState *st);
 
-static void buffer_clear_marks(Buffer *b);
-
 static void buffer_free(Buffer *b) {
     if (!b) return;
-    buffer_clear_marks(b);
     for (size_t i = 0; i < b->num_lines; i++) free(b->lines[i].data);
     free(b->lines);
     free(b->filename);
     free(b->git_marks);
     free(b->marks);
+    free(b->mc_marks);
     for (size_t i = 0; i < b->undo_top; i++) undo_state_free(&b->undo_stack[i]);
     for (size_t i = 0; i < b->redo_top; i++) undo_state_free(&b->redo_stack[i]);
     free(b);
@@ -1381,7 +1382,44 @@ static void buffer_load_marks(Buffer *b) {
     b->num_marks = 0;
     char path[PATH_MAX];
     if (!buffer_get_cache_path(b, "marks", path, sizeof(path))) return;
-    unlink(path);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+
+    char magic[8];
+    uint32_t cnt = 0;
+    if (fread(magic, 1, 8, fp) != 8 || memcmp(magic, "ETEMARK1", 8) != 0 ||
+        fread(&cnt, sizeof(cnt), 1, fp) != 1 || cnt > 100000U) {
+        fclose(fp);
+        return;
+    }
+    if (cnt > b->cap_marks) {
+        size_t ncap = cnt + 16;
+        Mark *nm = realloc(b->marks, ncap * sizeof(Mark));
+        if (!nm) {
+            fclose(fp);
+            return;
+        }
+        b->marks = nm;
+        b->cap_marks = ncap;
+    }
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t r = 0, c = 0;
+        int64_t ts = 0;
+        if (fread(&r, sizeof(r), 1, fp) != 1 ||
+            fread(&c, sizeof(c), 1, fp) != 1 ||
+            fread(&ts, sizeof(ts), 1, fp) != 1) {
+            b->num_marks = 0;
+            fclose(fp);
+            return;
+        }
+        b->marks[b->num_marks].row = (size_t)r;
+        b->marks[b->num_marks].col = (size_t)c;
+        b->marks[b->num_marks].created_at = ts;
+        b->marks[b->num_marks].vis_row = (size_t)r;
+        b->marks[b->num_marks].vis_col = (size_t)c;
+        b->num_marks++;
+    }
+    fclose(fp);
 }
 
 static void buffer_add_mark(Buffer *b, size_t row, size_t col) {
@@ -1413,19 +1451,45 @@ static void buffer_delete_mark(Buffer *b, size_t idx) {
     if (!b || idx >= b->num_marks) return;
     memmove(&b->marks[idx], &b->marks[idx + 1], (b->num_marks - idx - 1) * sizeof(Mark));
     b->num_marks--;
-    if (b->num_marks == 0 && E.cur_win && E.cur_win->buf == b) {
-        E.mc_active = false;
-    }
     buffer_save_marks(b);
 }
 
 static void buffer_clear_marks(Buffer *b) {
     if (!b) return;
     b->num_marks = 0;
+    buffer_save_marks(b);
+}
+
+static void mc_add_mark(Buffer *b, size_t row, size_t col) {
+    if (!b) return;
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        if (b->mc_marks[i].row == row && b->mc_marks[i].col == col) {
+            set_status(false, "MC mark already at line %zu:%zu", row + 1, col + 1);
+            return;
+        }
+    }
+    if (b->num_mc_marks == b->cap_mc_marks) {
+        size_t ncap = b->cap_mc_marks ? b->cap_mc_marks * 2 : 16;
+        Mark *nm = realloc(b->mc_marks, ncap * sizeof(Mark));
+        if (!nm) die("realloc");
+        b->mc_marks = nm;
+        b->cap_mc_marks = ncap;
+    }
+    b->mc_marks[b->num_mc_marks].row = row;
+    b->mc_marks[b->num_mc_marks].col = col;
+    b->mc_marks[b->num_mc_marks].created_at = (int64_t)time(NULL);
+    b->mc_marks[b->num_mc_marks].vis_row = row;
+    b->mc_marks[b->num_mc_marks].vis_col = col;
+    b->num_mc_marks++;
+    set_status(false, "MC mark added at line %zu:%zu (%zu total)", row + 1, col + 1, b->num_mc_marks);
+}
+
+static void mc_clear_marks(Buffer *b) {
+    if (!b) return;
+    b->num_mc_marks = 0;
     if (E.cur_win && E.cur_win->buf == b) {
         E.mc_active = false;
     }
-    buffer_save_marks(b);
 }
 
 static bool is_mark_line(const Buffer *b, size_t row) {
@@ -1438,8 +1502,8 @@ static bool is_mark_line(const Buffer *b, size_t row) {
 
 static bool is_mc_cursor_at(const Buffer *b, size_t row, size_t col) {
     if (!E.mc_active || !b) return false;
-    for (size_t i = 0; i < b->num_marks; i++) {
-        if (b->marks[i].row == row && b->marks[i].col == col) return true;
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        if (b->mc_marks[i].row == row && b->mc_marks[i].col == col) return true;
     }
     return false;
 }
@@ -1448,41 +1512,41 @@ static size_t max_col_for_mode(const Line *l, EditorMode mode);
 
 static void mc_clamp_and_dedup(Buffer *b, EditorMode mode) {
     if (!b || b->num_lines == 0) return;
-    for (size_t i = 0; i < b->num_marks; i++) {
-        if (b->marks[i].row >= b->num_lines) b->marks[i].row = b->num_lines - 1;
-        Line *l = &b->lines[b->marks[i].row];
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        if (b->mc_marks[i].row >= b->num_lines) b->mc_marks[i].row = b->num_lines - 1;
+        Line *l = &b->lines[b->mc_marks[i].row];
         size_t mc = max_col_for_mode(l, mode);
-        if (b->marks[i].col > mc) b->marks[i].col = mc;
-        if (b->marks[i].col > 0 && b->marks[i].col < l->len &&
-            (((unsigned char)l->data[b->marks[i].col] & 0xC0) == 0x80)) {
-            b->marks[i].col = utf8_prev(l->data, b->marks[i].col);
+        if (b->mc_marks[i].col > mc) b->mc_marks[i].col = mc;
+        if (b->mc_marks[i].col > 0 && b->mc_marks[i].col < l->len &&
+            (((unsigned char)l->data[b->mc_marks[i].col] & 0xC0) == 0x80)) {
+            b->mc_marks[i].col = utf8_prev(l->data, b->mc_marks[i].col);
         }
     }
     size_t out = 0;
-    for (size_t i = 0; i < b->num_marks; i++) {
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
         bool dup = false;
         for (size_t j = 0; j < out; j++) {
-            if (b->marks[j].row == b->marks[i].row &&
-                b->marks[j].col == b->marks[i].col) {
+            if (b->mc_marks[j].row == b->mc_marks[i].row &&
+                b->mc_marks[j].col == b->mc_marks[i].col) {
                 dup = true;
                 break;
             }
         }
-        if (!dup) b->marks[out++] = b->marks[i];
+        if (!dup) b->mc_marks[out++] = b->mc_marks[i];
     }
-    b->num_marks = out;
-    if (b->num_marks == 0) E.mc_active = false;
+    b->num_mc_marks = out;
+    if (b->num_mc_marks == 0) E.mc_active = false;
 }
 
 static size_t *mc_sorted_indices_desc(const Buffer *b) {
-    if (!b || b->num_marks == 0) return NULL;
-    size_t *idx = malloc(b->num_marks * sizeof(size_t));
+    if (!b || b->num_mc_marks == 0) return NULL;
+    size_t *idx = malloc(b->num_mc_marks * sizeof(size_t));
     if (!idx) die("malloc");
-    for (size_t i = 0; i < b->num_marks; i++) idx[i] = i;
-    for (size_t i = 0; i < b->num_marks; i++) {
-        for (size_t j = i + 1; j < b->num_marks; j++) {
-            const Mark *mi = &b->marks[idx[i]];
-            const Mark *mj = &b->marks[idx[j]];
+    for (size_t i = 0; i < b->num_mc_marks; i++) idx[i] = i;
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        for (size_t j = i + 1; j < b->num_mc_marks; j++) {
+            const Mark *mi = &b->mc_marks[idx[i]];
+            const Mark *mj = &b->mc_marks[idx[j]];
             if (mj->row > mi->row || (mj->row == mi->row && mj->col > mi->col)) {
                 size_t t = idx[i];
                 idx[i] = idx[j];
@@ -1495,9 +1559,9 @@ static size_t *mc_sorted_indices_desc(const Buffer *b) {
 
 static void clamp_cursor(WinNode *w, EditorMode mode);
 static void mc_sync_primary(WinNode *w) {
-    if (!w || !w->buf || w->buf->num_marks == 0) return;
-    w->row = w->buf->marks[0].row;
-    w->col = w->buf->marks[0].col;
+    if (!w || !w->buf || w->buf->num_mc_marks == 0) return;
+    w->row = w->buf->mc_marks[0].row;
+    w->col = w->buf->mc_marks[0].col;
     w->pref_col = w->col;
     clamp_cursor(w, E.mode);
 }
@@ -1505,41 +1569,41 @@ static void mc_sync_primary(WinNode *w) {
 static void mc_toggle(WinNode *w) {
     if (!w || !w->buf) return;
     if (E.mc_active) {
-        buffer_clear_marks(w->buf);
+        mc_clear_marks(w->buf);
         set_status(false, "Multicursor OFF (marks cleared)");
         return;
     }
-    if (w->buf->num_marks == 0) {
+    if (w->buf->num_mc_marks == 0) {
         set_status(true, "No marks (press Space a to add marks)");
         return;
     }
     mc_clamp_and_dedup(w->buf, E.mode);
-    if (w->buf->num_marks == 0) {
+    if (w->buf->num_mc_marks == 0) {
         set_status(true, "No marks (press Space a to add marks)");
         return;
     }
     E.mc_active = true;
     mc_sync_primary(w);
     set_status(false, "Multicursor ON (%zu cursor%s)",
-               w->buf->num_marks, w->buf->num_marks == 1 ? "" : "s");
+               w->buf->num_mc_marks, w->buf->num_mc_marks == 1 ? "" : "s");
 }
 
 static void mc_insert_bytes(Buffer *b, const char *s, size_t slen) {
-    if (!b || b->num_marks == 0 || slen == 0) return;
+    if (!b || b->num_mc_marks == 0 || slen == 0) return;
     size_t *idx = mc_sorted_indices_desc(b);
-    for (size_t k = 0; k < b->num_marks; k++) {
+    for (size_t k = 0; k < b->num_mc_marks; k++) {
         size_t mi = idx[k];
-        size_t r = b->marks[mi].row;
-        size_t c = b->marks[mi].col;
+        size_t r = b->mc_marks[mi].row;
+        size_t c = b->mc_marks[mi].col;
         if (r >= b->num_lines) continue;
         Line *l = &b->lines[r];
         if (c > l->len) c = l->len;
         line_insert_bytes(l, c, s, slen);
-        b->marks[mi].col = c + slen;
+        b->mc_marks[mi].col = c + slen;
         for (size_t p = 0; p < k; p++) {
             size_t pi = idx[p];
-            if (b->marks[pi].row == r && b->marks[pi].col > c) {
-                b->marks[pi].col += slen;
+            if (b->mc_marks[pi].row == r && b->mc_marks[pi].col > c) {
+                b->mc_marks[pi].col += slen;
             }
         }
     }
@@ -1549,12 +1613,12 @@ static void mc_insert_bytes(Buffer *b, const char *s, size_t slen) {
 }
 
 static void mc_insert_newline(Buffer *b) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     size_t *idx = mc_sorted_indices_desc(b);
-    for (size_t k = 0; k < b->num_marks; k++) {
+    for (size_t k = 0; k < b->num_mc_marks; k++) {
         size_t mi = idx[k];
-        size_t r = b->marks[mi].row;
-        size_t c = b->marks[mi].col;
+        size_t r = b->mc_marks[mi].row;
+        size_t c = b->mc_marks[mi].col;
         if (r >= b->num_lines) continue;
         Line *l = &b->lines[r];
         if (c > l->len) c = l->len;
@@ -1566,15 +1630,15 @@ static void mc_insert_newline(Buffer *b) {
         free(tail);
         for (size_t p = 0; p < k; p++) {
             size_t pi = idx[p];
-            if (b->marks[pi].row > r) {
-                b->marks[pi].row++;
-            } else if (b->marks[pi].row == r && b->marks[pi].col > c) {
-                b->marks[pi].row = r + 1;
-                b->marks[pi].col -= c;
+            if (b->mc_marks[pi].row > r) {
+                b->mc_marks[pi].row++;
+            } else if (b->mc_marks[pi].row == r && b->mc_marks[pi].col > c) {
+                b->mc_marks[pi].row = r + 1;
+                b->mc_marks[pi].col -= c;
             }
         }
-        b->marks[mi].row = r + 1;
-        b->marks[mi].col = 0;
+        b->mc_marks[mi].row = r + 1;
+        b->mc_marks[mi].col = 0;
     }
     free(idx);
     b->dirty = true;
@@ -1582,13 +1646,13 @@ static void mc_insert_newline(Buffer *b) {
 }
 
 static void mc_backspace(Buffer *b) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     size_t *idx = mc_sorted_indices_desc(b);
     bool changed = false;
-    for (size_t k = 0; k < b->num_marks; k++) {
+    for (size_t k = 0; k < b->num_mc_marks; k++) {
         size_t mi = idx[k];
-        size_t r = b->marks[mi].row;
-        size_t c = b->marks[mi].col;
+        size_t r = b->mc_marks[mi].row;
+        size_t c = b->mc_marks[mi].col;
         if (r >= b->num_lines) continue;
         if (c > 0) {
             Line *l = &b->lines[r];
@@ -1596,12 +1660,12 @@ static void mc_backspace(Buffer *b) {
             size_t prev = utf8_prev(l->data, c);
             size_t del_len = c - prev;
             line_delete_range(l, prev, del_len);
-            b->marks[mi].col = prev;
+            b->mc_marks[mi].col = prev;
             for (size_t p = 0; p < k; p++) {
                 size_t pi = idx[p];
-                if (b->marks[pi].row == r && b->marks[pi].col > prev) {
-                    if (b->marks[pi].col >= prev + del_len) b->marks[pi].col -= del_len;
-                    else b->marks[pi].col = prev;
+                if (b->mc_marks[pi].row == r && b->mc_marks[pi].col > prev) {
+                    if (b->mc_marks[pi].col >= prev + del_len) b->mc_marks[pi].col -= del_len;
+                    else b->mc_marks[pi].col = prev;
                 }
             }
             changed = true;
@@ -1614,16 +1678,16 @@ static void mc_backspace(Buffer *b) {
             }
             for (size_t p = 0; p < k; p++) {
                 size_t pi = idx[p];
-                if (b->marks[pi].row == r) {
-                    b->marks[pi].row = r - 1;
-                    b->marks[pi].col += new_col;
-                } else if (b->marks[pi].row > r) {
-                    b->marks[pi].row--;
+                if (b->mc_marks[pi].row == r) {
+                    b->mc_marks[pi].row = r - 1;
+                    b->mc_marks[pi].col += new_col;
+                } else if (b->mc_marks[pi].row > r) {
+                    b->mc_marks[pi].row--;
                 }
             }
             buffer_delete_line(b, r);
-            b->marks[mi].row = r - 1;
-            b->marks[mi].col = new_col;
+            b->mc_marks[mi].row = r - 1;
+            b->mc_marks[mi].col = new_col;
             changed = true;
         }
     }
@@ -1636,13 +1700,13 @@ static void mc_backspace(Buffer *b) {
 }
 
 static void mc_delete_forward(Buffer *b) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     size_t *idx = mc_sorted_indices_desc(b);
     bool changed = false;
-    for (size_t k = 0; k < b->num_marks; k++) {
+    for (size_t k = 0; k < b->num_mc_marks; k++) {
         size_t mi = idx[k];
-        size_t r = b->marks[mi].row;
-        size_t c = b->marks[mi].col;
+        size_t r = b->mc_marks[mi].row;
+        size_t c = b->mc_marks[mi].col;
         if (r >= b->num_lines) continue;
         Line *l = &b->lines[r];
         if (c < l->len) {
@@ -1651,9 +1715,9 @@ static void mc_delete_forward(Buffer *b) {
             line_delete_range(l, c, del_len);
             for (size_t p = 0; p < k; p++) {
                 size_t pi = idx[p];
-                if (b->marks[pi].row == r && b->marks[pi].col > c) {
-                    if (b->marks[pi].col >= c + del_len) b->marks[pi].col -= del_len;
-                    else b->marks[pi].col = c;
+                if (b->mc_marks[pi].row == r && b->mc_marks[pi].col > c) {
+                    if (b->mc_marks[pi].col >= c + del_len) b->mc_marks[pi].col -= del_len;
+                    else b->mc_marks[pi].col = c;
                 }
             }
             changed = true;
@@ -1663,11 +1727,11 @@ static void mc_delete_forward(Buffer *b) {
             if (nl->len > 0) line_insert_bytes(l, old_len, nl->data, nl->len);
             for (size_t p = 0; p < k; p++) {
                 size_t pi = idx[p];
-                if (b->marks[pi].row == r + 1) {
-                    b->marks[pi].row = r;
-                    b->marks[pi].col += old_len;
-                } else if (b->marks[pi].row > r + 1) {
-                    b->marks[pi].row--;
+                if (b->mc_marks[pi].row == r + 1) {
+                    b->mc_marks[pi].row = r;
+                    b->mc_marks[pi].col += old_len;
+                } else if (b->mc_marks[pi].row > r + 1) {
+                    b->mc_marks[pi].row--;
                 }
             }
             buffer_delete_line(b, r + 1);
@@ -1683,13 +1747,13 @@ static void mc_delete_forward(Buffer *b) {
 }
 
 static void mc_delete_word_back(Buffer *b) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     size_t *idx = mc_sorted_indices_desc(b);
     bool changed = false;
-    for (size_t k = 0; k < b->num_marks; k++) {
+    for (size_t k = 0; k < b->num_mc_marks; k++) {
         size_t mi = idx[k];
-        size_t r = b->marks[mi].row;
-        size_t c = b->marks[mi].col;
+        size_t r = b->mc_marks[mi].row;
+        size_t c = b->mc_marks[mi].col;
         if (r >= b->num_lines) continue;
         Line *l = &b->lines[r];
         if (c == 0) {
@@ -1699,16 +1763,16 @@ static void mc_delete_word_back(Buffer *b) {
                 if (l->len > 0) line_insert_bytes(prev_l, prev_l->len, l->data, l->len);
                 for (size_t p = 0; p < k; p++) {
                     size_t pi = idx[p];
-                    if (b->marks[pi].row == r) {
-                        b->marks[pi].row = r - 1;
-                        b->marks[pi].col += new_col;
-                    } else if (b->marks[pi].row > r) {
-                        b->marks[pi].row--;
+                    if (b->mc_marks[pi].row == r) {
+                        b->mc_marks[pi].row = r - 1;
+                        b->mc_marks[pi].col += new_col;
+                    } else if (b->mc_marks[pi].row > r) {
+                        b->mc_marks[pi].row--;
                     }
                 }
                 buffer_delete_line(b, r);
-                b->marks[mi].row = r - 1;
-                b->marks[mi].col = new_col;
+                b->mc_marks[mi].row = r - 1;
+                b->mc_marks[mi].col = new_col;
                 changed = true;
             }
             continue;
@@ -1729,12 +1793,12 @@ static void mc_delete_word_back(Buffer *b) {
         }
         size_t del_len = c - p_pos;
         line_delete_range(l, p_pos, del_len);
-        b->marks[mi].col = p_pos;
+        b->mc_marks[mi].col = p_pos;
         for (size_t p = 0; p < k; p++) {
             size_t pi = idx[p];
-            if (b->marks[pi].row == r && b->marks[pi].col > p_pos) {
-                if (b->marks[pi].col >= p_pos + del_len) b->marks[pi].col -= del_len;
-                else b->marks[pi].col = p_pos;
+            if (b->mc_marks[pi].row == r && b->mc_marks[pi].col > p_pos) {
+                if (b->mc_marks[pi].col >= p_pos + del_len) b->mc_marks[pi].col -= del_len;
+                else b->mc_marks[pi].col = p_pos;
             }
         }
         changed = true;
@@ -1748,13 +1812,13 @@ static void mc_delete_word_back(Buffer *b) {
 }
 
 static void mc_delete_word_forward(Buffer *b) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     size_t *idx = mc_sorted_indices_desc(b);
     bool changed = false;
-    for (size_t k = 0; k < b->num_marks; k++) {
+    for (size_t k = 0; k < b->num_mc_marks; k++) {
         size_t mi = idx[k];
-        size_t r = b->marks[mi].row;
-        size_t c = b->marks[mi].col;
+        size_t r = b->mc_marks[mi].row;
+        size_t c = b->mc_marks[mi].col;
         if (r >= b->num_lines) continue;
         Line *l = &b->lines[r];
         if (c >= l->len) {
@@ -1764,11 +1828,11 @@ static void mc_delete_word_forward(Buffer *b) {
                 if (nl->len > 0) line_insert_bytes(l, old_len, nl->data, nl->len);
                 for (size_t p = 0; p < k; p++) {
                     size_t pi = idx[p];
-                    if (b->marks[pi].row == r + 1) {
-                        b->marks[pi].row = r;
-                        b->marks[pi].col += old_len;
-                    } else if (b->marks[pi].row > r + 1) {
-                        b->marks[pi].row--;
+                    if (b->mc_marks[pi].row == r + 1) {
+                        b->mc_marks[pi].row = r;
+                        b->mc_marks[pi].col += old_len;
+                    } else if (b->mc_marks[pi].row > r + 1) {
+                        b->mc_marks[pi].row--;
                     }
                 }
                 buffer_delete_line(b, r + 1);
@@ -1793,9 +1857,9 @@ static void mc_delete_word_forward(Buffer *b) {
             line_delete_range(l, c, del_len);
             for (size_t p = 0; p < k; p++) {
                 size_t pi = idx[p];
-                if (b->marks[pi].row == r && b->marks[pi].col > c) {
-                    if (b->marks[pi].col >= c + del_len) b->marks[pi].col -= del_len;
-                    else b->marks[pi].col = c;
+                if (b->mc_marks[pi].row == r && b->mc_marks[pi].col > c) {
+                    if (b->mc_marks[pi].col >= c + del_len) b->mc_marks[pi].col -= del_len;
+                    else b->mc_marks[pi].col = c;
                 }
             }
             changed = true;
@@ -1875,14 +1939,14 @@ static void mc_move_step(WinNode *tmp, int kind, int arg, EditorMode mode, bool 
 }
 
 static void mc_move_all_ex(Buffer *b, int kind, int arg, int count, EditorMode mode) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     if (count < 1) count = 1;
     WinNode tmp;
     memset(&tmp, 0, sizeof(tmp));
     tmp.buf = b;
-    for (size_t i = 0; i < b->num_marks; i++) {
-        tmp.row = b->marks[i].row;
-        tmp.col = b->marks[i].col;
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        tmp.row = b->mc_marks[i].row;
+        tmp.col = b->mc_marks[i].col;
         tmp.pref_col = tmp.col;
         clamp_cursor(&tmp, mode);
         if (kind == 'g' || kind == 'G' || kind == '0' || kind == '^' || kind == '$') {
@@ -1892,8 +1956,8 @@ static void mc_move_all_ex(Buffer *b, int kind, int arg, int count, EditorMode m
                 mc_move_step(&tmp, kind, arg, mode, false);
             }
         }
-        b->marks[i].row = tmp.row;
-        b->marks[i].col = tmp.col;
+        b->mc_marks[i].row = tmp.row;
+        b->mc_marks[i].col = tmp.col;
     }
     mc_clamp_and_dedup(b, mode);
 }
@@ -1904,12 +1968,12 @@ static void mc_move_all(Buffer *b, int kind, EditorMode mode) {
 
 static size_t *mc_unique_rows_desc(const Buffer *b, size_t *out_cnt) {
     *out_cnt = 0;
-    if (!b || b->num_marks == 0) return NULL;
-    size_t *rows = malloc(b->num_marks * sizeof(size_t));
+    if (!b || b->num_mc_marks == 0) return NULL;
+    size_t *rows = malloc(b->num_mc_marks * sizeof(size_t));
     if (!rows) die("malloc");
     size_t n = 0;
-    for (size_t i = 0; i < b->num_marks; i++) {
-        size_t r = b->marks[i].row;
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        size_t r = b->mc_marks[i].row;
         if (r >= b->num_lines) r = b->num_lines - 1;
         bool seen = false;
         for (size_t j = 0; j < n; j++) {
@@ -1931,11 +1995,11 @@ static size_t *mc_unique_rows_desc(const Buffer *b, size_t *out_cnt) {
 }
 
 static void mc_open_line(Buffer *b, bool below, bool auto_ind, bool enter_insert) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     size_t *idx = mc_sorted_indices_desc(b);
-    for (size_t k = 0; k < b->num_marks; k++) {
+    for (size_t k = 0; k < b->num_mc_marks; k++) {
         size_t mi = idx[k];
-        size_t r = b->marks[mi].row;
+        size_t r = b->mc_marks[mi].row;
         if (r >= b->num_lines) continue;
         char ind[256];
         size_t ilen = 0;
@@ -1949,10 +2013,10 @@ static void mc_open_line(Buffer *b, bool below, bool auto_ind, bool enter_insert
         buffer_insert_line(b, ins_at, ind, ilen);
         for (size_t p = 0; p < k; p++) {
             size_t pi = idx[p];
-            if (b->marks[pi].row >= ins_at) b->marks[pi].row++;
+            if (b->mc_marks[pi].row >= ins_at) b->mc_marks[pi].row++;
         }
-        b->marks[mi].row = ins_at;
-        b->marks[mi].col = ilen;
+        b->mc_marks[mi].row = ins_at;
+        b->mc_marks[mi].col = ilen;
     }
     free(idx);
     b->dirty = true;
@@ -1962,18 +2026,18 @@ static void mc_open_line(Buffer *b, bool below, bool auto_ind, bool enter_insert
 }
 
 static void mc_toggle_case(Buffer *b, int count) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     if (count < 1) count = 1;
     bool any = false;
-    for (size_t i = 0; i < b->num_marks; i++) {
-        size_t r = b->marks[i].row;
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        size_t r = b->mc_marks[i].row;
         if (r >= b->num_lines) continue;
         Line *l = &b->lines[r];
-        size_t pos = b->marks[i].col;
+        size_t pos = b->mc_marks[i].col;
         for (int c = 0; c < count && pos < l->len; c++) {
             if (toggle_case_at(l, &pos)) any = true;
         }
-        b->marks[i].col = pos;
+        b->mc_marks[i].col = pos;
     }
     if (any) {
         b->dirty = true;
@@ -1983,7 +2047,7 @@ static void mc_toggle_case(Buffer *b, int count) {
 }
 
 static void mc_clear_line_content(Buffer *b, bool enter_insert) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     size_t n = 0;
     size_t *rows = mc_unique_rows_desc(b, &n);
     bool changed = false;
@@ -1997,7 +2061,7 @@ static void mc_clear_line_content(Buffer *b, bool enter_insert) {
         }
     }
     free(rows);
-    for (size_t i = 0; i < b->num_marks; i++) b->marks[i].col = 0;
+    for (size_t i = 0; i < b->num_mc_marks; i++) b->mc_marks[i].col = 0;
     if (changed) {
         b->dirty = true;
         b->edit_seq++;
@@ -2007,7 +2071,7 @@ static void mc_clear_line_content(Buffer *b, bool enter_insert) {
 }
 
 static void mc_indent_lines(Buffer *b, bool indent, int count) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     if (count < 1) count = 1;
     size_t n = 0;
     size_t *rows = mc_unique_rows_desc(b, &n);
@@ -2019,8 +2083,8 @@ static void mc_indent_lines(Buffer *b, bool indent, int count) {
             if (indent) {
                 if (l->len == 0 && n > 1) continue;
                 line_insert_bytes(l, 0, "    ", TAB_WIDTH);
-                for (size_t m = 0; m < b->num_marks; m++) {
-                    if (b->marks[m].row == r) b->marks[m].col += TAB_WIDTH;
+                for (size_t m = 0; m < b->num_mc_marks; m++) {
+                    if (b->mc_marks[m].row == r) b->mc_marks[m].col += TAB_WIDTH;
                 }
                 changed = true;
             } else {
@@ -2031,9 +2095,9 @@ static void mc_indent_lines(Buffer *b, bool indent, int count) {
                 }
                 if (rem > 0) {
                     line_delete_range(l, 0, rem);
-                    for (size_t m = 0; m < b->num_marks; m++) {
-                        if (b->marks[m].row == r) {
-                            b->marks[m].col = (b->marks[m].col >= rem) ? (b->marks[m].col - rem) : 0;
+                    for (size_t m = 0; m < b->num_mc_marks; m++) {
+                        if (b->mc_marks[m].row == r) {
+                            b->mc_marks[m].col = (b->mc_marks[m].col >= rem) ? (b->mc_marks[m].col - rem) : 0;
                         }
                     }
                     changed = true;
@@ -2050,7 +2114,7 @@ static void mc_indent_lines(Buffer *b, bool indent, int count) {
 }
 
 static void mc_toggle_comment(Buffer *b) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     size_t n = 0;
     size_t *rows = mc_unique_rows_desc(b, &n);
     const char *pref = "// ";
@@ -2095,9 +2159,9 @@ static void mc_toggle_comment(Buffer *b) {
             else if (l->len - ind >= pref_trim && memcmp(l->data + ind, pref_trim ? pref : "", pref_trim) == 0) rem = pref_trim;
             if (rem > 0) {
                 line_delete_range(l, ind, rem);
-                for (size_t m = 0; m < b->num_marks; m++) {
-                    if (b->marks[m].row == r && b->marks[m].col > ind) {
-                        b->marks[m].col = (b->marks[m].col >= ind + rem) ? (b->marks[m].col - rem) : ind;
+                for (size_t m = 0; m < b->num_mc_marks; m++) {
+                    if (b->mc_marks[m].row == r && b->mc_marks[m].col > ind) {
+                        b->mc_marks[m].col = (b->mc_marks[m].col >= ind + rem) ? (b->mc_marks[m].col - rem) : ind;
                     }
                 }
             }
@@ -2112,9 +2176,9 @@ static void mc_toggle_comment(Buffer *b) {
         } else {
             if (any_nonblank && ind == l->len) continue;
             line_insert_bytes(l, ind, pref, pref_len);
-            for (size_t m = 0; m < b->num_marks; m++) {
-                if (b->marks[m].row == r && b->marks[m].col >= ind) {
-                    b->marks[m].col += pref_len;
+            for (size_t m = 0; m < b->num_mc_marks; m++) {
+                if (b->mc_marks[m].row == r && b->mc_marks[m].col >= ind) {
+                    b->mc_marks[m].col += pref_len;
                 }
             }
             if (suff_len > 0) line_insert_bytes(l, l->len, suff, suff_len);
@@ -2128,7 +2192,7 @@ static void mc_toggle_comment(Buffer *b) {
 
 static void mc_paste(Buffer *b, bool before, int count) {
     sync_yank_from_clipboard();
-    if (!E.yank_buf || !b || b->num_marks == 0) return;
+    if (!E.yank_buf || !b || b->num_mc_marks == 0) return;
     if (count < 1) count = 1;
     if (E.yank_is_line) {
         size_t n = 0;
@@ -2148,8 +2212,8 @@ static void mc_paste(Buffer *b, bool before, int count) {
                     p = nl + 1;
                 }
             }
-            for (size_t m = 0; m < b->num_marks; m++) {
-                if (b->marks[m].row >= ins_at) b->marks[m].row += inserted;
+            for (size_t m = 0; m < b->num_mc_marks; m++) {
+                if (b->mc_marks[m].row >= ins_at) b->mc_marks[m].row += inserted;
             }
         }
         free(rows);
@@ -2159,12 +2223,12 @@ static void mc_paste(Buffer *b, bool before, int count) {
     } else {
         size_t *idx = mc_sorted_indices_desc(b);
         size_t ylen = strlen(E.yank_buf);
-        for (size_t k = 0; k < b->num_marks; k++) {
+        for (size_t k = 0; k < b->num_mc_marks; k++) {
             size_t mi = idx[k];
-            size_t r = b->marks[mi].row;
+            size_t r = b->mc_marks[mi].row;
             if (r >= b->num_lines) continue;
             Line *l = &b->lines[r];
-            size_t ins_col = b->marks[mi].col;
+            size_t ins_col = b->mc_marks[mi].col;
             if (!before && l->len > 0 && ins_col < l->len) {
                 ins_col = utf8_next(l->data, l->len, ins_col);
             }
@@ -2176,11 +2240,11 @@ static void mc_paste(Buffer *b, bool before, int count) {
                 }
                 for (size_t p = 0; p < k; p++) {
                     size_t pi = idx[p];
-                    if (b->marks[pi].row == r && b->marks[pi].col >= ins_col) {
-                        b->marks[pi].col += added;
+                    if (b->mc_marks[pi].row == r && b->mc_marks[pi].col >= ins_col) {
+                        b->mc_marks[pi].col += added;
                     }
                 }
-                b->marks[mi].col = (ins_col + added > 0) ? utf8_prev(l->data, ins_col + added) : 0;
+                b->mc_marks[mi].col = (ins_col + added > 0) ? utf8_prev(l->data, ins_col + added) : 0;
             } else {
                 const char *p = E.yank_buf;
                 size_t cur_r = r;
@@ -2214,13 +2278,13 @@ static void mc_paste(Buffer *b, bool before, int count) {
                         free(tail);
                         for (size_t q = 0; q < k; q++) {
                             size_t qi = idx[q];
-                            if (b->marks[qi].row > r) b->marks[qi].row += extra_lines;
+                            if (b->mc_marks[qi].row > r) b->mc_marks[qi].row += extra_lines;
                         }
                         cur_c = last_len;
                     }
                 }
-                b->marks[mi].row = cur_r;
-                b->marks[mi].col = (cur_c > 0) ? utf8_prev(b->lines[cur_r].data, cur_c) : 0;
+                b->mc_marks[mi].row = cur_r;
+                b->mc_marks[mi].col = (cur_c > 0) ? utf8_prev(b->lines[cur_r].data, cur_c) : 0;
             }
         }
         free(idx);
@@ -2231,12 +2295,12 @@ static void mc_paste(Buffer *b, bool before, int count) {
 }
 
 static void mc_linewise_op(Buffer *b, int op, int eff_count) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     if (eff_count < 1) eff_count = 1;
     bool *marked = calloc(b->num_lines, sizeof(bool));
     if (!marked) die("calloc");
-    for (size_t i = 0; i < b->num_marks; i++) {
-        size_t sr = b->marks[i].row;
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        size_t sr = b->mc_marks[i].row;
         if (sr >= b->num_lines) sr = b->num_lines - 1;
         size_t er = sr + (size_t)eff_count - 1;
         if (er >= b->num_lines) er = b->num_lines - 1;
@@ -2261,16 +2325,16 @@ static void mc_linewise_op(Buffer *b, int op, int eff_count) {
             if (b->num_lines == 1) {
                 b->lines[0].len = 0;
                 b->lines[0].data[0] = '\0';
-                for (size_t m = 0; m < b->num_marks; m++) {
-                    b->marks[m].row = 0;
-                    b->marks[m].col = 0;
+                for (size_t m = 0; m < b->num_mc_marks; m++) {
+                    b->mc_marks[m].row = 0;
+                    b->mc_marks[m].col = 0;
                 }
             } else {
                 buffer_delete_line(b, idx);
-                for (size_t m = 0; m < b->num_marks; m++) {
-                    if (b->marks[m].row > idx) b->marks[m].row--;
-                    else if (b->marks[m].row >= b->num_lines) b->marks[m].row = b->num_lines - 1;
-                    b->marks[m].col = 0;
+                for (size_t m = 0; m < b->num_mc_marks; m++) {
+                    if (b->mc_marks[m].row > idx) b->mc_marks[m].row--;
+                    else if (b->mc_marks[m].row >= b->num_lines) b->mc_marks[m].row = b->num_lines - 1;
+                    b->mc_marks[m].col = 0;
                 }
             }
         }
@@ -2283,7 +2347,7 @@ static void mc_linewise_op(Buffer *b, int op, int eff_count) {
 }
 
 static void mc_charwise_op_motion(Buffer *b, int op, int kind, int arg, int eff_count, bool inclusive) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     if (eff_count < 1) eff_count = 1;
     size_t *idx = mc_sorted_indices_desc(b);
     ABuf yank_ab = {0};
@@ -2292,10 +2356,10 @@ static void mc_charwise_op_motion(Buffer *b, int op, int kind, int arg, int eff_
     memset(&tmp, 0, sizeof(tmp));
     tmp.buf = b;
 
-    for (size_t k = 0; k < b->num_marks; k++) {
+    for (size_t k = 0; k < b->num_mc_marks; k++) {
         size_t mi = idx[k];
-        size_t sr = b->marks[mi].row;
-        size_t sc = b->marks[mi].col;
+        size_t sr = b->mc_marks[mi].row;
+        size_t sc = b->mc_marks[mi].col;
         if (sr >= b->num_lines) continue;
         tmp.row = sr;
         tmp.col = sc;
@@ -2365,9 +2429,9 @@ static void mc_charwise_op_motion(Buffer *b, int op, int kind, int arg, int eff_
                     line_delete_range(l, c1, del_len);
                     for (size_t p = 0; p < k; p++) {
                         size_t pi = idx[p];
-                        if (b->marks[pi].row == r1 && b->marks[pi].col > c1) {
-                            if (b->marks[pi].col >= c1 + del_len) b->marks[pi].col -= del_len;
-                            else b->marks[pi].col = c1;
+                        if (b->mc_marks[pi].row == r1 && b->mc_marks[pi].col > c1) {
+                            if (b->mc_marks[pi].col >= c1 + del_len) b->mc_marks[pi].col -= del_len;
+                            else b->mc_marks[pi].col = c1;
                         }
                     }
                     changed = true;
@@ -2385,22 +2449,22 @@ static void mc_charwise_op_motion(Buffer *b, int op, int kind, int arg, int eff_
                 size_t del_lines = r2 - r1;
                 for (size_t p = 0; p < k; p++) {
                     size_t pi = idx[p];
-                    if (b->marks[pi].row > r2) {
-                        b->marks[pi].row -= del_lines;
-                    } else if (b->marks[pi].row == r2) {
-                        b->marks[pi].row = r1;
-                        if (b->marks[pi].col >= tail_start) b->marks[pi].col = c1 + (b->marks[pi].col - tail_start);
-                        else b->marks[pi].col = c1;
-                    } else if (b->marks[pi].row > r1) {
-                        b->marks[pi].row = r1;
-                        b->marks[pi].col = c1;
+                    if (b->mc_marks[pi].row > r2) {
+                        b->mc_marks[pi].row -= del_lines;
+                    } else if (b->mc_marks[pi].row == r2) {
+                        b->mc_marks[pi].row = r1;
+                        if (b->mc_marks[pi].col >= tail_start) b->mc_marks[pi].col = c1 + (b->mc_marks[pi].col - tail_start);
+                        else b->mc_marks[pi].col = c1;
+                    } else if (b->mc_marks[pi].row > r1) {
+                        b->mc_marks[pi].row = r1;
+                        b->mc_marks[pi].col = c1;
                     }
                 }
                 for (size_t r = r1 + 1; r <= r2; r++) buffer_delete_line(b, r1 + 1);
                 changed = true;
             }
-            b->marks[mi].row = r1;
-            b->marks[mi].col = c1;
+            b->mc_marks[mi].row = r1;
+            b->mc_marks[mi].col = c1;
         }
     }
     free(idx);
@@ -2423,22 +2487,22 @@ static void mc_add_mark_silent(Buffer *b, size_t row, size_t col) {
     if (col > 0 && col < l->len && (((unsigned char)l->data[col] & 0xC0) == 0x80)) {
         col = utf8_prev(l->data, col);
     }
-    for (size_t i = 0; i < b->num_marks; i++) {
-        if (b->marks[i].row == row && b->marks[i].col == col) return;
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        if (b->mc_marks[i].row == row && b->mc_marks[i].col == col) return;
     }
-    if (b->num_marks == b->cap_marks) {
-        size_t ncap = b->cap_marks ? b->cap_marks * 2 : 16;
-        Mark *nm = realloc(b->marks, ncap * sizeof(Mark));
+    if (b->num_mc_marks == b->cap_mc_marks) {
+        size_t ncap = b->cap_mc_marks ? b->cap_mc_marks * 2 : 16;
+        Mark *nm = realloc(b->mc_marks, ncap * sizeof(Mark));
         if (!nm) die("realloc");
-        b->marks = nm;
-        b->cap_marks = ncap;
+        b->mc_marks = nm;
+        b->cap_mc_marks = ncap;
     }
-    b->marks[b->num_marks].row = row;
-    b->marks[b->num_marks].col = col;
-    b->marks[b->num_marks].created_at = (int64_t)time(NULL);
-    b->marks[b->num_marks].vis_row = row;
-    b->marks[b->num_marks].vis_col = col;
-    b->num_marks++;
+    b->mc_marks[b->num_mc_marks].row = row;
+    b->mc_marks[b->num_mc_marks].col = col;
+    b->mc_marks[b->num_mc_marks].created_at = (int64_t)time(NULL);
+    b->mc_marks[b->num_mc_marks].vis_row = row;
+    b->mc_marks[b->num_mc_marks].vis_col = col;
+    b->num_mc_marks++;
 }
 
 static size_t line_vcol_insert_pos(const Line *l, size_t target_vcol, size_t *out_vc);
@@ -2452,7 +2516,7 @@ static void mc_add_marks_from_visual(WinNode *w, bool enable_mc) {
     if (!w || !w->buf) return;
     Buffer *b = w->buf;
     size_t added = 0;
-    size_t before_cnt = b->num_marks;
+    size_t before_cnt = b->num_mc_marks;
     if (E.mode == MODE_VISUAL_BLOCK) {
         size_t sr = 0, er = 0, svc = 0, evc = 0;
         visual_block_bounds(&sr, &er, &svc, &evc);
@@ -2478,26 +2542,25 @@ static void mc_add_marks_from_visual(WinNode *w, bool enable_mc) {
             mc_add_mark_silent(b, r, col);
         }
     }
-    added = (b->num_marks >= before_cnt) ? (b->num_marks - before_cnt) : 0;
-    buffer_save_marks(b);
+    added = (b->num_mc_marks >= before_cnt) ? (b->num_mc_marks - before_cnt) : 0;
     E.mode = MODE_NORMAL;
-    if (enable_mc && b->num_marks > 0) {
+    if (enable_mc && b->num_mc_marks > 0) {
         mc_clamp_and_dedup(b, MODE_NORMAL);
         E.mc_active = true;
         mc_sync_primary(w);
         set_status(false, "Multicursor ON (%zu cursor%s)",
-                   b->num_marks, b->num_marks == 1 ? "" : "s");
+                   b->num_mc_marks, b->num_mc_marks == 1 ? "" : "s");
     } else {
         set_status(false, "Added %zu mark%s (%zu total)",
-                   added, added == 1 ? "" : "s", b->num_marks);
+                   added, added == 1 ? "" : "s", b->num_mc_marks);
     }
 }
 
 static void mc_snapshot_vis_anchors(Buffer *b) {
     if (!b) return;
-    for (size_t i = 0; i < b->num_marks; i++) {
-        b->marks[i].vis_row = b->marks[i].row;
-        b->marks[i].vis_col = b->marks[i].col;
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        b->mc_marks[i].vis_row = b->mc_marks[i].row;
+        b->mc_marks[i].vis_col = b->mc_marks[i].col;
     }
 }
 
@@ -2523,11 +2586,11 @@ static void mc_mark_block_bounds(const Buffer *b, const Mark *m,
 }
 
 static void mc_visual_rows_op(Buffer *b, int op) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     bool *marked = calloc(b->num_lines, sizeof(bool));
     if (!marked) die("calloc");
-    for (size_t i = 0; i < b->num_marks; i++) {
-        size_t r1 = b->marks[i].vis_row, r2 = b->marks[i].row;
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        size_t r1 = b->mc_marks[i].vis_row, r2 = b->mc_marks[i].row;
         if (r1 >= b->num_lines) r1 = b->num_lines - 1;
         if (r2 >= b->num_lines) r2 = b->num_lines - 1;
         if (r1 > r2) { size_t t = r1; r1 = r2; r2 = t; }
@@ -2537,9 +2600,9 @@ static void mc_visual_rows_op(Buffer *b, int op) {
         for (size_t r = 0; r < b->num_lines; r++) {
             if (!marked[r] || b->lines[r].len == 0) continue;
             line_insert_bytes(&b->lines[r], 0, "    ", TAB_WIDTH);
-            for (size_t m = 0; m < b->num_marks; m++) {
-                if (b->marks[m].row == r) b->marks[m].col += TAB_WIDTH;
-                if (b->marks[m].vis_row == r) b->marks[m].vis_col += TAB_WIDTH;
+            for (size_t m = 0; m < b->num_mc_marks; m++) {
+                if (b->mc_marks[m].row == r) b->mc_marks[m].col += TAB_WIDTH;
+                if (b->mc_marks[m].vis_row == r) b->mc_marks[m].vis_col += TAB_WIDTH;
             }
         }
         b->dirty = true; b->edit_seq++;
@@ -2554,9 +2617,9 @@ static void mc_visual_rows_op(Buffer *b, int op) {
             }
             if (rem > 0) {
                 line_delete_range(l, 0, rem);
-                for (size_t m = 0; m < b->num_marks; m++) {
-                    if (b->marks[m].row == r) b->marks[m].col = (b->marks[m].col >= rem) ? (b->marks[m].col - rem) : 0;
-                    if (b->marks[m].vis_row == r) b->marks[m].vis_col = (b->marks[m].vis_col >= rem) ? (b->marks[m].vis_col - rem) : 0;
+                for (size_t m = 0; m < b->num_mc_marks; m++) {
+                    if (b->mc_marks[m].row == r) b->mc_marks[m].col = (b->mc_marks[m].col >= rem) ? (b->mc_marks[m].col - rem) : 0;
+                    if (b->mc_marks[m].vis_row == r) b->mc_marks[m].vis_col = (b->mc_marks[m].vis_col >= rem) ? (b->mc_marks[m].vis_col - rem) : 0;
                 }
             }
         }
@@ -2609,7 +2672,7 @@ static void mc_visual_rows_op(Buffer *b, int op) {
 }
 
 static void mc_visual_op(Buffer *b, int op) {
-    if (!b || b->num_marks == 0) return;
+    if (!b || b->num_mc_marks == 0) return;
     if (op == '>' || op == '<' || op == 'C') {
         mc_visual_rows_op(b, op);
         return;
@@ -2618,8 +2681,8 @@ static void mc_visual_op(Buffer *b, int op) {
     if (vmode == MODE_VISUAL_LINE) {
         bool *marked = calloc(b->num_lines, sizeof(bool));
         if (!marked) die("calloc");
-        for (size_t i = 0; i < b->num_marks; i++) {
-            size_t r1 = b->marks[i].vis_row, r2 = b->marks[i].row;
+        for (size_t i = 0; i < b->num_mc_marks; i++) {
+            size_t r1 = b->mc_marks[i].vis_row, r2 = b->mc_marks[i].row;
             if (r1 >= b->num_lines) r1 = b->num_lines - 1;
             if (r2 >= b->num_lines) r2 = b->num_lines - 1;
             if (r1 > r2) { size_t t = r1; r1 = r2; r2 = t; }
@@ -2656,13 +2719,13 @@ static void mc_visual_op(Buffer *b, int op) {
                 if (b->num_lines == 1) {
                     b->lines[0].len = 0;
                     b->lines[0].data[0] = '\0';
-                    for (size_t m = 0; m < b->num_marks; m++) { b->marks[m].row = 0; b->marks[m].col = 0; }
+                    for (size_t m = 0; m < b->num_mc_marks; m++) { b->mc_marks[m].row = 0; b->mc_marks[m].col = 0; }
                 } else {
                     buffer_delete_line(b, idx);
-                    for (size_t m = 0; m < b->num_marks; m++) {
-                        if (b->marks[m].row > idx) b->marks[m].row--;
-                        else if (b->marks[m].row >= b->num_lines) b->marks[m].row = b->num_lines - 1;
-                        b->marks[m].col = 0;
+                    for (size_t m = 0; m < b->num_mc_marks; m++) {
+                        if (b->mc_marks[m].row > idx) b->mc_marks[m].row--;
+                        else if (b->mc_marks[m].row >= b->num_lines) b->mc_marks[m].row = b->num_lines - 1;
+                        b->mc_marks[m].col = 0;
                     }
                 }
             }
@@ -2678,11 +2741,11 @@ static void mc_visual_op(Buffer *b, int op) {
     ABuf yank_ab = {0};
     bool changed = false;
 
-    for (size_t k = 0; k < b->num_marks; k++) {
+    for (size_t k = 0; k < b->num_mc_marks; k++) {
         size_t mi = idx[k];
         if (vmode == MODE_VISUAL_BLOCK) {
             size_t sr = 0, er = 0, svc = 0, evc = 0;
-            mc_mark_block_bounds(b, &b->marks[mi], &sr, &er, &svc, &evc);
+            mc_mark_block_bounds(b, &b->mc_marks[mi], &sr, &er, &svc, &evc);
             for (size_t r = er + 1; r > sr; r--) {
                 size_t rr = r - 1;
                 Line *l = &b->lines[rr];
@@ -2704,9 +2767,9 @@ static void mc_visual_op(Buffer *b, int op) {
                         line_delete_range(l, bs, del_len);
                         for (size_t p = 0; p < k; p++) {
                             size_t pi = idx[p];
-                            if (b->marks[pi].row == rr && b->marks[pi].col > bs) {
-                                if (b->marks[pi].col >= bs + del_len) b->marks[pi].col -= del_len;
-                                else b->marks[pi].col = bs;
+                            if (b->mc_marks[pi].row == rr && b->mc_marks[pi].col > bs) {
+                                if (b->mc_marks[pi].col >= bs + del_len) b->mc_marks[pi].col -= del_len;
+                                else b->mc_marks[pi].col = bs;
                             }
                         }
                         changed = true;
@@ -2716,12 +2779,12 @@ static void mc_visual_op(Buffer *b, int op) {
             if (op == 'd' || op == 'c') {
                 size_t bs = 0, be = 0;
                 line_vcol_span(&b->lines[sr], svc, evc, &bs, &be);
-                b->marks[mi].row = sr;
-                b->marks[mi].col = bs;
+                b->mc_marks[mi].row = sr;
+                b->mc_marks[mi].col = bs;
             }
         } else { /* MODE_VISUAL */
             size_t sr = 0, sc = 0, er = 0, ec = 0;
-            mc_mark_char_bounds(&b->marks[mi], &sr, &sc, &er, &ec);
+            mc_mark_char_bounds(&b->mc_marks[mi], &sr, &sc, &er, &ec);
             if (sr >= b->num_lines) continue;
             if (er >= b->num_lines) er = b->num_lines - 1;
             if (op == 'y') {
@@ -2778,9 +2841,9 @@ static void mc_visual_op(Buffer *b, int op) {
                         line_delete_range(l, sc, del_len);
                         for (size_t p = 0; p < k; p++) {
                             size_t pi = idx[p];
-                            if (b->marks[pi].row == sr && b->marks[pi].col > sc) {
-                                if (b->marks[pi].col >= sc + del_len) b->marks[pi].col -= del_len;
-                                else b->marks[pi].col = sc;
+                            if (b->mc_marks[pi].row == sr && b->mc_marks[pi].col > sc) {
+                                if (b->mc_marks[pi].col >= sc + del_len) b->mc_marks[pi].col -= del_len;
+                                else b->mc_marks[pi].col = sc;
                             }
                         }
                         changed = true;
@@ -2796,21 +2859,21 @@ static void mc_visual_op(Buffer *b, int op) {
                     size_t del_lines = er - sr;
                     for (size_t p = 0; p < k; p++) {
                         size_t pi = idx[p];
-                        if (b->marks[pi].row > er) b->marks[pi].row -= del_lines;
-                        else if (b->marks[pi].row == er) {
-                            b->marks[pi].row = sr;
-                            if (b->marks[pi].col >= tail_start) b->marks[pi].col = sc + (b->marks[pi].col - tail_start);
-                            else b->marks[pi].col = sc;
-                        } else if (b->marks[pi].row > sr) {
-                            b->marks[pi].row = sr;
-                            b->marks[pi].col = sc;
+                        if (b->mc_marks[pi].row > er) b->mc_marks[pi].row -= del_lines;
+                        else if (b->mc_marks[pi].row == er) {
+                            b->mc_marks[pi].row = sr;
+                            if (b->mc_marks[pi].col >= tail_start) b->mc_marks[pi].col = sc + (b->mc_marks[pi].col - tail_start);
+                            else b->mc_marks[pi].col = sc;
+                        } else if (b->mc_marks[pi].row > sr) {
+                            b->mc_marks[pi].row = sr;
+                            b->mc_marks[pi].col = sc;
                         }
                     }
                     for (size_t r = sr + 1; r <= er; r++) buffer_delete_line(b, sr + 1);
                     changed = true;
                 }
-                b->marks[mi].row = sr;
-                b->marks[mi].col = sc;
+                b->mc_marks[mi].row = sr;
+                b->mc_marks[mi].col = sc;
             }
         }
     }
@@ -4386,7 +4449,7 @@ static void paste_clipboard_any_mode(void) {
 
     if (E.mode == MODE_INSERT) {
         E.comp_open = false;
-        if (E.mc_active && b->num_marks > 0 && !strchr(E.yank_buf, '\n')) {
+        if (E.mc_active && b->num_mc_marks > 0 && !strchr(E.yank_buf, '\n')) {
             size_t len = strlen(E.yank_buf);
             mc_insert_bytes(b, E.yank_buf, len);
             mc_sync_primary(w);
@@ -6316,8 +6379,8 @@ static bool is_cell_selected(const WinNode *w, size_t r, size_t c) {
     if (E.mc_active && w->buf && w->buf->num_marks > 0 &&
         (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE || E.mode == MODE_VISUAL_BLOCK)) {
         Buffer *b = w->buf;
-        for (size_t i = 0; i < b->num_marks; i++) {
-            const Mark *m = &b->marks[i];
+        for (size_t i = 0; i < b->num_mc_marks; i++) {
+            const Mark *m = &b->mc_marks[i];
             if (E.mode == MODE_VISUAL_LINE) {
                 size_t r1 = m->vis_row, r2 = m->row;
                 if (r1 > r2) { size_t t = r1; r1 = r2; r2 = t; }
@@ -7019,8 +7082,8 @@ static void render_window(ABuf *ab, WinNode *node) {
     }
 
     char mode_seg[48], file_seg[256], right_st[64];
-    if (active_ed && E.mc_active && b->num_marks > 0) {
-        snprintf(mode_seg, sizeof(mode_seg), " %s [MC:%zu] ", mstr, b->num_marks);
+    if (active_ed && E.mc_active && b->num_mc_marks > 0) {
+        snprintf(mode_seg, sizeof(mode_seg), " %s [MC:%zu] ", mstr, b->num_mc_marks);
     } else {
         snprintf(mode_seg, sizeof(mode_seg), " %s ", mstr);
     }
@@ -10639,7 +10702,7 @@ static void process_normal_or_visual_key(int key) {
             if (key == BIND_SPC_MARK_ADD) {
                 clear_pending();
                 if (is_vis_mode) mc_add_marks_from_visual(w, false);
-                else buffer_add_mark(b, w->row, w->col);
+                else mc_add_mark(b, w->row, w->col);
                 return;
             }
             if (key == BIND_SPC_MULTICURSOR) {
@@ -10650,10 +10713,9 @@ static void process_normal_or_visual_key(int key) {
             }
             if (key == BIND_SPC_MARKS_CLEAR) {
                 clear_pending();
-                size_t old_cnt = b->num_marks;
-                buffer_clear_marks(b);
-                E.mc_active = false;
-                set_status(false, "Cleared %zu mark%s", old_cnt, old_cnt == 1 ? "" : "s");
+                size_t old_cnt = b->num_mc_marks;
+                mc_clear_marks(b);
+                set_status(false, "Cleared %zu MC mark%s", old_cnt, old_cnt == 1 ? "" : "s");
                 return;
             }
             E.space_seq = 0;
@@ -10684,7 +10746,7 @@ static void process_normal_or_visual_key(int key) {
         if (mp == 'f' || mp == 'F') {
             if (key >= 32 && key < 256) {
                 int eff = (E.has_count1 ? E.count1 : 1) * (E.has_count2 ? E.count2 : 1);
-                if (E.mc_active && E.mode == MODE_NORMAL && b->num_marks > 0) {
+                if (E.mc_active && E.mode == MODE_NORMAL && b->num_mc_marks > 0) {
                     if (E.op_char) {
                         buffer_push_undo(b, w->row, w->col);
                         mc_charwise_op_motion(b, E.op_char, mp, key, eff, mp == 'f');
@@ -10764,7 +10826,7 @@ static void process_normal_or_visual_key(int key) {
                     clamp_cursor(w, E.mode);
                 }
             } else if (key == BIND_G_COMMENT) {
-                if (E.mc_active && b->num_marks > 0) {
+                if (E.mc_active && b->num_mc_marks > 0) {
                     buffer_push_undo(b, w->row, w->col);
                     if (E.mode == MODE_NORMAL) mc_toggle_comment(b);
                     else mc_visual_op(b, 'C');
@@ -10866,7 +10928,7 @@ static void process_normal_or_visual_key(int key) {
     int eff_count = (E.has_count1 ? E.count1 : 1) * (E.has_count2 ? E.count2 : 1);
 
     if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE || E.mode == MODE_VISUAL_BLOCK) {
-        if (E.mc_active && b->num_marks > 0 && E.motion_prefix == 0) {
+        if (E.mc_active && b->num_mc_marks > 0 && E.motion_prefix == 0) {
             if (key == BIND_VIS_DEL || key == BIND_VIS_DEL_ALT) {
                 clear_pending();
                 buffer_push_undo(b, w->row, w->col);
@@ -10907,16 +10969,16 @@ static void process_normal_or_visual_key(int key) {
             if (E.mode == MODE_VISUAL_BLOCK && (key == BIND_MODE_INSERT_BOL || key == BIND_MODE_APPEND_EOL)) {
                 clear_pending();
                 buffer_push_undo(b, w->row, w->col);
-                for (size_t i = 0; i < b->num_marks; i++) {
+                for (size_t i = 0; i < b->num_mc_marks; i++) {
                     size_t sr = 0, er = 0, svc = 0, evc = 0;
-                    mc_mark_block_bounds(b, &b->marks[i], &sr, &er, &svc, &evc);
-                    b->marks[i].row = sr;
+                    mc_mark_block_bounds(b, &b->mc_marks[i], &sr, &er, &svc, &evc);
+                    b->mc_marks[i].row = sr;
                     if (key == BIND_MODE_INSERT_BOL) {
-                        b->marks[i].col = line_vcol_insert_pos(&b->lines[sr], svc, NULL);
+                        b->mc_marks[i].col = line_vcol_insert_pos(&b->lines[sr], svc, NULL);
                     } else {
                         size_t bs = 0, be = 0;
                         line_vcol_span(&b->lines[sr], svc, evc, &bs, &be);
-                        b->marks[i].col = (be > bs) ? be : line_vcol_insert_pos(&b->lines[sr], evc + 1, NULL);
+                        b->mc_marks[i].col = (be > bs) ? be : line_vcol_insert_pos(&b->lines[sr], evc + 1, NULL);
                     }
                 }
                 E.mode = MODE_INSERT;
@@ -11000,7 +11062,7 @@ static void process_normal_or_visual_key(int key) {
 
     if (E.op_char != 0 && key == E.op_char) {
         int op = E.op_char;
-        if (E.mc_active && E.mode == MODE_NORMAL && b->num_marks > 0) {
+        if (E.mc_active && E.mode == MODE_NORMAL && b->num_mc_marks > 0) {
             clear_pending();
             if (op == 'd' || op == 'c') buffer_push_undo(b, w->row, w->col);
             mc_linewise_op(b, op, eff_count);
@@ -11028,7 +11090,7 @@ static void process_normal_or_visual_key(int key) {
 
     size_t sr = w->row, sc = w->col;
 
-    if (E.mc_active && E.mode == MODE_NORMAL && E.motion_prefix == 0 && b->num_marks > 0) {
+    if (E.mc_active && E.mode == MODE_NORMAL && E.motion_prefix == 0 && b->num_mc_marks > 0) {
         if (E.op_char != 0) {
             int op = E.op_char;
             if (key == KEY_ESC || key == KEY_CTRL_C) {
@@ -11148,11 +11210,11 @@ static void process_normal_or_visual_key(int key) {
             if (key == BIND_MODE_APPEND) {
                 clear_pending();
                 buffer_push_undo(b, w->row, w->col);
-                for (size_t i = 0; i < b->num_marks; i++) {
-                    if (b->marks[i].row < b->num_lines) {
-                        Line *l = &b->lines[b->marks[i].row];
-                        if (l->len > 0 && b->marks[i].col < l->len) {
-                            b->marks[i].col = utf8_next(l->data, l->len, b->marks[i].col);
+                for (size_t i = 0; i < b->num_mc_marks; i++) {
+                    if (b->mc_marks[i].row < b->num_lines) {
+                        Line *l = &b->lines[b->mc_marks[i].row];
+                        if (l->len > 0 && b->mc_marks[i].col < l->len) {
+                            b->mc_marks[i].col = utf8_next(l->data, l->len, b->mc_marks[i].col);
                         }
                     }
                 }
