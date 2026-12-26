@@ -91,6 +91,9 @@
 #define BIND_SPC_WIN_DOWN        'j'
 #define BIND_SPC_WIN_UP          'k'
 #define BIND_SPC_WIN_RIGHT       'l'
+#define BIND_SPC_MARK_ADD        'a'
+#define BIND_SPC_MULTICURSOR     's'
+#define BIND_SPC_MARKS_CLEAR     'd'
 #define BIND_G_TOP               'g'
 #define BIND_G_RESELECT_VIS      'v'
 #define BIND_G_COMMENT           'c'
@@ -485,6 +488,7 @@ typedef struct {
     bool marks_open;
     size_t marks_sel;
     size_t marks_off;
+    bool mc_active;
     bool help_open;
     size_t help_off;
     bool help_search_active;
@@ -1412,6 +1416,12 @@ static void buffer_load_marks(Buffer *b) {
 
 static void buffer_add_mark(Buffer *b, size_t row, size_t col) {
     if (!b) return;
+    for (size_t i = 0; i < b->num_marks; i++) {
+        if (b->marks[i].row == row && b->marks[i].col == col) {
+            set_status(false, "Mark already at line %zu:%zu", row + 1, col + 1);
+            return;
+        }
+    }
     if (b->num_marks == b->cap_marks) {
         size_t ncap = b->cap_marks ? b->cap_marks * 2 : 16;
         Mark *nm = realloc(b->marks, ncap * sizeof(Mark));
@@ -1424,20 +1434,450 @@ static void buffer_add_mark(Buffer *b, size_t row, size_t col) {
     b->marks[b->num_marks].created_at = (int64_t)time(NULL);
     b->num_marks++;
     buffer_save_marks(b);
-    set_status(false, "Mark saved at line %zu", row + 1);
+    set_status(false, "Mark saved at line %zu:%zu (%zu total)", row + 1, col + 1, b->num_marks);
 }
 
 static void buffer_delete_mark(Buffer *b, size_t idx) {
     if (!b || idx >= b->num_marks) return;
     memmove(&b->marks[idx], &b->marks[idx + 1], (b->num_marks - idx - 1) * sizeof(Mark));
     b->num_marks--;
+    if (b->num_marks == 0 && E.cur_win && E.cur_win->buf == b) {
+        E.mc_active = false;
+    }
     buffer_save_marks(b);
 }
 
 static void buffer_clear_marks(Buffer *b) {
     if (!b) return;
     b->num_marks = 0;
+    if (E.cur_win && E.cur_win->buf == b) {
+        E.mc_active = false;
+    }
     buffer_save_marks(b);
+}
+
+static bool is_mark_line(const Buffer *b, size_t row) {
+    if (!b) return false;
+    for (size_t i = 0; i < b->num_marks; i++) {
+        if (b->marks[i].row == row) return true;
+    }
+    return false;
+}
+
+static bool is_mc_cursor_at(const Buffer *b, size_t row, size_t col) {
+    if (!E.mc_active || !b) return false;
+    for (size_t i = 0; i < b->num_marks; i++) {
+        if (b->marks[i].row == row && b->marks[i].col == col) return true;
+    }
+    return false;
+}
+
+static size_t max_col_for_mode(const Line *l, EditorMode mode);
+
+static void mc_clamp_and_dedup(Buffer *b, EditorMode mode) {
+    if (!b || b->num_lines == 0) return;
+    for (size_t i = 0; i < b->num_marks; i++) {
+        if (b->marks[i].row >= b->num_lines) b->marks[i].row = b->num_lines - 1;
+        Line *l = &b->lines[b->marks[i].row];
+        size_t mc = max_col_for_mode(l, mode);
+        if (b->marks[i].col > mc) b->marks[i].col = mc;
+        if (b->marks[i].col > 0 && b->marks[i].col < l->len &&
+            (((unsigned char)l->data[b->marks[i].col] & 0xC0) == 0x80)) {
+            b->marks[i].col = utf8_prev(l->data, b->marks[i].col);
+        }
+    }
+    size_t out = 0;
+    for (size_t i = 0; i < b->num_marks; i++) {
+        bool dup = false;
+        for (size_t j = 0; j < out; j++) {
+            if (b->marks[j].row == b->marks[i].row &&
+                b->marks[j].col == b->marks[i].col) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) b->marks[out++] = b->marks[i];
+    }
+    b->num_marks = out;
+    if (b->num_marks == 0) E.mc_active = false;
+}
+
+static size_t *mc_sorted_indices_desc(const Buffer *b) {
+    if (!b || b->num_marks == 0) return NULL;
+    size_t *idx = malloc(b->num_marks * sizeof(size_t));
+    if (!idx) die("malloc");
+    for (size_t i = 0; i < b->num_marks; i++) idx[i] = i;
+    for (size_t i = 0; i < b->num_marks; i++) {
+        for (size_t j = i + 1; j < b->num_marks; j++) {
+            const Mark *mi = &b->marks[idx[i]];
+            const Mark *mj = &b->marks[idx[j]];
+            if (mj->row > mi->row || (mj->row == mi->row && mj->col > mi->col)) {
+                size_t t = idx[i];
+                idx[i] = idx[j];
+                idx[j] = t;
+            }
+        }
+    }
+    return idx;
+}
+
+static void clamp_cursor(WinNode *w, EditorMode mode);
+static void mc_sync_primary(WinNode *w) {
+    if (!w || !w->buf || w->buf->num_marks == 0) return;
+    w->row = w->buf->marks[0].row;
+    w->col = w->buf->marks[0].col;
+    w->pref_col = w->col;
+    clamp_cursor(w, E.mode);
+}
+
+static void mc_toggle(WinNode *w) {
+    if (!w || !w->buf) return;
+    if (E.mc_active) {
+        E.mc_active = false;
+        set_status(false, "Multicursor OFF");
+        return;
+    }
+    if (w->buf->num_marks == 0) {
+        set_status(true, "No marks (press Space a to add marks)");
+        return;
+    }
+    mc_clamp_and_dedup(w->buf, E.mode);
+    if (w->buf->num_marks == 0) {
+        set_status(true, "No marks (press Space a to add marks)");
+        return;
+    }
+    E.mc_active = true;
+    mc_sync_primary(w);
+    set_status(false, "Multicursor ON (%zu cursor%s)",
+               w->buf->num_marks, w->buf->num_marks == 1 ? "" : "s");
+}
+
+static void mc_insert_bytes(Buffer *b, const char *s, size_t slen) {
+    if (!b || b->num_marks == 0 || slen == 0) return;
+    size_t *idx = mc_sorted_indices_desc(b);
+    for (size_t k = 0; k < b->num_marks; k++) {
+        size_t mi = idx[k];
+        size_t r = b->marks[mi].row;
+        size_t c = b->marks[mi].col;
+        if (r >= b->num_lines) continue;
+        Line *l = &b->lines[r];
+        if (c > l->len) c = l->len;
+        line_insert_bytes(l, c, s, slen);
+        b->marks[mi].col = c + slen;
+        for (size_t p = 0; p < k; p++) {
+            size_t pi = idx[p];
+            if (b->marks[pi].row == r && b->marks[pi].col > c) {
+                b->marks[pi].col += slen;
+            }
+        }
+    }
+    free(idx);
+    b->dirty = true;
+    b->edit_seq++;
+}
+
+static void mc_insert_newline(Buffer *b) {
+    if (!b || b->num_marks == 0) return;
+    size_t *idx = mc_sorted_indices_desc(b);
+    for (size_t k = 0; k < b->num_marks; k++) {
+        size_t mi = idx[k];
+        size_t r = b->marks[mi].row;
+        size_t c = b->marks[mi].col;
+        if (r >= b->num_lines) continue;
+        Line *l = &b->lines[r];
+        if (c > l->len) c = l->len;
+        size_t tail_len = l->len - c;
+        char *tail = tail_len ? strdup(l->data + c) : strdup("");
+        l->len = c;
+        l->data[c] = '\0';
+        buffer_insert_line(b, r + 1, tail, tail_len);
+        free(tail);
+        for (size_t p = 0; p < k; p++) {
+            size_t pi = idx[p];
+            if (b->marks[pi].row > r) {
+                b->marks[pi].row++;
+            } else if (b->marks[pi].row == r && b->marks[pi].col > c) {
+                b->marks[pi].row = r + 1;
+                b->marks[pi].col -= c;
+            }
+        }
+        b->marks[mi].row = r + 1;
+        b->marks[mi].col = 0;
+    }
+    free(idx);
+    b->dirty = true;
+    b->edit_seq++;
+}
+
+static void mc_backspace(Buffer *b) {
+    if (!b || b->num_marks == 0) return;
+    size_t *idx = mc_sorted_indices_desc(b);
+    bool changed = false;
+    for (size_t k = 0; k < b->num_marks; k++) {
+        size_t mi = idx[k];
+        size_t r = b->marks[mi].row;
+        size_t c = b->marks[mi].col;
+        if (r >= b->num_lines) continue;
+        if (c > 0) {
+            Line *l = &b->lines[r];
+            if (c > l->len) c = l->len;
+            size_t prev = utf8_prev(l->data, c);
+            size_t del_len = c - prev;
+            line_delete_range(l, prev, del_len);
+            b->marks[mi].col = prev;
+            for (size_t p = 0; p < k; p++) {
+                size_t pi = idx[p];
+                if (b->marks[pi].row == r && b->marks[pi].col > prev) {
+                    if (b->marks[pi].col >= prev + del_len) b->marks[pi].col -= del_len;
+                    else b->marks[pi].col = prev;
+                }
+            }
+            changed = true;
+        } else if (r > 0) {
+            Line *prev_l = &b->lines[r - 1];
+            Line *cur_l = &b->lines[r];
+            size_t new_col = prev_l->len;
+            if (cur_l->len > 0) {
+                line_insert_bytes(prev_l, prev_l->len, cur_l->data, cur_l->len);
+            }
+            for (size_t p = 0; p < k; p++) {
+                size_t pi = idx[p];
+                if (b->marks[pi].row == r) {
+                    b->marks[pi].row = r - 1;
+                    b->marks[pi].col += new_col;
+                } else if (b->marks[pi].row > r) {
+                    b->marks[pi].row--;
+                }
+            }
+            buffer_delete_line(b, r);
+            b->marks[mi].row = r - 1;
+            b->marks[mi].col = new_col;
+            changed = true;
+        }
+    }
+    free(idx);
+    if (changed) {
+        b->dirty = true;
+        b->edit_seq++;
+    }
+    mc_clamp_and_dedup(b, MODE_INSERT);
+}
+
+static void mc_delete_forward(Buffer *b) {
+    if (!b || b->num_marks == 0) return;
+    size_t *idx = mc_sorted_indices_desc(b);
+    bool changed = false;
+    for (size_t k = 0; k < b->num_marks; k++) {
+        size_t mi = idx[k];
+        size_t r = b->marks[mi].row;
+        size_t c = b->marks[mi].col;
+        if (r >= b->num_lines) continue;
+        Line *l = &b->lines[r];
+        if (c < l->len) {
+            size_t nc = utf8_next(l->data, l->len, c);
+            size_t del_len = nc - c;
+            line_delete_range(l, c, del_len);
+            for (size_t p = 0; p < k; p++) {
+                size_t pi = idx[p];
+                if (b->marks[pi].row == r && b->marks[pi].col > c) {
+                    if (b->marks[pi].col >= c + del_len) b->marks[pi].col -= del_len;
+                    else b->marks[pi].col = c;
+                }
+            }
+            changed = true;
+        } else if (r + 1 < b->num_lines) {
+            Line *nl = &b->lines[r + 1];
+            size_t old_len = l->len;
+            if (nl->len > 0) line_insert_bytes(l, old_len, nl->data, nl->len);
+            for (size_t p = 0; p < k; p++) {
+                size_t pi = idx[p];
+                if (b->marks[pi].row == r + 1) {
+                    b->marks[pi].row = r;
+                    b->marks[pi].col += old_len;
+                } else if (b->marks[pi].row > r + 1) {
+                    b->marks[pi].row--;
+                }
+            }
+            buffer_delete_line(b, r + 1);
+            changed = true;
+        }
+    }
+    free(idx);
+    if (changed) {
+        b->dirty = true;
+        b->edit_seq++;
+    }
+    mc_clamp_and_dedup(b, E.mode);
+}
+
+static void mc_delete_word_back(Buffer *b) {
+    if (!b || b->num_marks == 0) return;
+    size_t *idx = mc_sorted_indices_desc(b);
+    bool changed = false;
+    for (size_t k = 0; k < b->num_marks; k++) {
+        size_t mi = idx[k];
+        size_t r = b->marks[mi].row;
+        size_t c = b->marks[mi].col;
+        if (r >= b->num_lines) continue;
+        Line *l = &b->lines[r];
+        if (c == 0) {
+            if (r > 0) {
+                Line *prev_l = &b->lines[r - 1];
+                size_t new_col = prev_l->len;
+                if (l->len > 0) line_insert_bytes(prev_l, prev_l->len, l->data, l->len);
+                for (size_t p = 0; p < k; p++) {
+                    size_t pi = idx[p];
+                    if (b->marks[pi].row == r) {
+                        b->marks[pi].row = r - 1;
+                        b->marks[pi].col += new_col;
+                    } else if (b->marks[pi].row > r) {
+                        b->marks[pi].row--;
+                    }
+                }
+                buffer_delete_line(b, r);
+                b->marks[mi].row = r - 1;
+                b->marks[mi].col = new_col;
+                changed = true;
+            }
+            continue;
+        }
+        if (c > l->len) c = l->len;
+        size_t p_pos = utf8_prev(l->data, c);
+        while (p_pos > 0 && isspace((unsigned char)l->data[p_pos])) {
+            p_pos = utf8_prev(l->data, p_pos);
+        }
+        if (!isspace((unsigned char)l->data[p_pos])) {
+            bool wc = is_word_char((unsigned char)l->data[p_pos]);
+            while (p_pos > 0) {
+                size_t pp = utf8_prev(l->data, p_pos);
+                unsigned char ch = (unsigned char)l->data[pp];
+                if (isspace(ch) || is_word_char(ch) != wc) break;
+                p_pos = pp;
+            }
+        }
+        size_t del_len = c - p_pos;
+        line_delete_range(l, p_pos, del_len);
+        b->marks[mi].col = p_pos;
+        for (size_t p = 0; p < k; p++) {
+            size_t pi = idx[p];
+            if (b->marks[pi].row == r && b->marks[pi].col > p_pos) {
+                if (b->marks[pi].col >= p_pos + del_len) b->marks[pi].col -= del_len;
+                else b->marks[pi].col = p_pos;
+            }
+        }
+        changed = true;
+    }
+    free(idx);
+    if (changed) {
+        b->dirty = true;
+        b->edit_seq++;
+    }
+    mc_clamp_and_dedup(b, E.mode);
+}
+
+static void mc_delete_word_forward(Buffer *b) {
+    if (!b || b->num_marks == 0) return;
+    size_t *idx = mc_sorted_indices_desc(b);
+    bool changed = false;
+    for (size_t k = 0; k < b->num_marks; k++) {
+        size_t mi = idx[k];
+        size_t r = b->marks[mi].row;
+        size_t c = b->marks[mi].col;
+        if (r >= b->num_lines) continue;
+        Line *l = &b->lines[r];
+        if (c >= l->len) {
+            if (r + 1 < b->num_lines) {
+                Line *nl = &b->lines[r + 1];
+                size_t old_len = l->len;
+                if (nl->len > 0) line_insert_bytes(l, old_len, nl->data, nl->len);
+                for (size_t p = 0; p < k; p++) {
+                    size_t pi = idx[p];
+                    if (b->marks[pi].row == r + 1) {
+                        b->marks[pi].row = r;
+                        b->marks[pi].col += old_len;
+                    } else if (b->marks[pi].row > r + 1) {
+                        b->marks[pi].row--;
+                    }
+                }
+                buffer_delete_line(b, r + 1);
+                changed = true;
+            }
+            continue;
+        }
+        size_t p_pos = c;
+        while (p_pos < l->len && isspace((unsigned char)l->data[p_pos])) {
+            p_pos = utf8_next(l->data, l->len, p_pos);
+        }
+        if (p_pos < l->len) {
+            bool wc = is_word_char((unsigned char)l->data[p_pos]);
+            while (p_pos < l->len) {
+                unsigned char ch = (unsigned char)l->data[p_pos];
+                if (isspace(ch) || is_word_char(ch) != wc) break;
+                p_pos = utf8_next(l->data, l->len, p_pos);
+            }
+        }
+        size_t del_len = p_pos - c;
+        if (del_len > 0) {
+            line_delete_range(l, c, del_len);
+            for (size_t p = 0; p < k; p++) {
+                size_t pi = idx[p];
+                if (b->marks[pi].row == r && b->marks[pi].col > c) {
+                    if (b->marks[pi].col >= c + del_len) b->marks[pi].col -= del_len;
+                    else b->marks[pi].col = c;
+                }
+            }
+            changed = true;
+        }
+    }
+    free(idx);
+    if (changed) {
+        b->dirty = true;
+        b->edit_seq++;
+    }
+    mc_clamp_and_dedup(b, E.mode);
+}
+
+static void move_left(WinNode *w, EditorMode mode);
+static void move_right(WinNode *w, EditorMode mode);
+static void move_up(WinNode *w, EditorMode mode);
+static void move_down(WinNode *w, EditorMode mode);
+static void move_word_forward(WinNode *w, bool big_word, bool for_op);
+static void move_word_back(WinNode *w, bool big_word);
+static void move_word_end(WinNode *w, bool big_word);
+
+static void mc_move_all(Buffer *b, int kind, EditorMode mode) {
+    if (!b || b->num_marks == 0) return;
+    WinNode tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.buf = b;
+    for (size_t i = 0; i < b->num_marks; i++) {
+        tmp.row = b->marks[i].row;
+        tmp.col = b->marks[i].col;
+        tmp.pref_col = tmp.col;
+        clamp_cursor(&tmp, mode);
+        switch (kind) {
+            case 'h': move_left(&tmp, mode); break;
+            case 'l': move_right(&tmp, mode); break;
+            case 'k': move_up(&tmp, mode); break;
+            case 'j': move_down(&tmp, mode); break;
+            case 'w': move_word_forward(&tmp, false, false); break;
+            case 'b': move_word_back(&tmp, false); break;
+            case 'e': move_word_end(&tmp, false); break;
+            case '0': tmp.col = 0; break;
+            case '$': tmp.col = max_col_for_mode(&b->lines[tmp.row], mode); break;
+            case '^': {
+                Line *l = &b->lines[tmp.row];
+                size_t c = 0;
+                while (c < l->len && isspace((unsigned char)l->data[c])) c++;
+                if (c >= l->len && l->len > 0 && mode != MODE_INSERT) c = utf8_prev(l->data, l->len);
+                tmp.col = c;
+                break;
+            }
+        }
+        b->marks[i].row = tmp.row;
+        b->marks[i].col = tmp.col;
+    }
+    mc_clamp_and_dedup(b, mode);
 }
 
 static bool undo_write_state(FILE *fp, const UndoState *st) {
@@ -2019,7 +2459,10 @@ static void tab_switch(int idx) {
     E.cur_tab = idx;
     E.root = E.tabs[idx].root;
     E.cur_win = E.tabs[idx].cur_win;
-    if (E.cur_win && E.cur_win->buf) lsp_ensure_for_buffer(E.cur_win->buf);
+    if (E.cur_win && E.cur_win->buf) {
+        if (E.cur_win->buf->num_marks == 0) E.mc_active = false;
+        lsp_ensure_for_buffer(E.cur_win->buf);
+    }
 }
 
 static void tab_create(void) {
@@ -3001,6 +3444,13 @@ static void paste_clipboard_any_mode(void) {
 
     if (E.mode == MODE_INSERT) {
         E.comp_open = false;
+        if (E.mc_active && b->num_marks > 0 && !strchr(E.yank_buf, '\n')) {
+            size_t len = strlen(E.yank_buf);
+            mc_insert_bytes(b, E.yank_buf, len);
+            mc_sync_primary(w);
+            lsp_did_change(b);
+            return;
+        }
         const char *p = E.yank_buf;
         const char *nl = strchr(p, '\n');
         if (!nl) {
@@ -4312,6 +4762,7 @@ static void open_file_in_current_win(const char *raw_path) {
     E.cur_win->row_off = 0;
     E.cur_win->col_off = 0;
     E.cur_win->sub_row_off = 0;
+    if (found->num_marks == 0) E.mc_active = false;
     gc_unused_buffers();
     lsp_ensure_for_buffer(found);
 }
@@ -5326,6 +5777,7 @@ static void render_window(ABuf *ab, WinNode *node) {
             else if (gm == '+') ab_str(ab, "\x1b[38;5;77;1m+\x1b[0m");
             else if (gm == '~') ab_str(ab, "\x1b[38;5;75;1m~\x1b[0m");
             else if (gm == '-') ab_str(ab, "\x1b[38;5;203;1m-\x1b[0m");
+            else if (is_mark_line(b, filerow)) ab_str(ab, E.mc_active ? "\x1b[38;5;212;1m*\x1b[0m" : "\x1b[38;5;141m*\x1b[0m");
             else ab_str(ab, " ");
             if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
             const char *num_col = is_cur_line ? "\x1b[38;5;220;1m" : "\x1b[38;5;243m";
@@ -5418,9 +5870,11 @@ static void render_window(ABuf *ab, WinNode *node) {
                             if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                             in_sel = false;
                         }
-                        if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
+                        bool mc_cur = (s == 0 && E.mc_active && w == E.cur_win && is_mc_cursor_at(b, filerow, i));
+                        if (mc_cur) ab_append(ab, "\x1b[48;5;212;38;5;232;1m", 22);
+                        else if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
                         ab_append(ab, " ", 1);
-                        if (!sel && hl) {
+                        if (mc_cur || (!sel && hl)) {
                             ab_append(ab, "\x1b[0m", 4);
                             if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                         }
@@ -5453,14 +5907,16 @@ static void render_window(ABuf *ab, WinNode *node) {
                         if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                         in_sel = false;
                     }
-                    if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
+                    bool mc_cur = (E.mc_active && w == E.cur_win && is_mc_cursor_at(b, filerow, i));
+                    if (mc_cur) ab_append(ab, "\x1b[48;5;212;38;5;232;1m", 22);
+                    else if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
                     else if (!sel && cur_col) ab_append(ab, cur_col, cur_col_len);
                     if (next_i - i == 1 && (((unsigned char)l->data[i] < 0x20) || (unsigned char)l->data[i] == 0x7f)) {
                         ab_append(ab, ".", 1);
                     } else {
                         ab_append(ab, l->data + i, next_i - i);
                     }
-                    if (!sel && (hl || cur_col)) {
+                    if (mc_cur || (!sel && (hl || cur_col))) {
                         ab_append(ab, "\x1b[0m", 4);
                         if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                     }
@@ -5528,6 +5984,11 @@ static void render_window(ABuf *ab, WinNode *node) {
                 ab_append(ab, "\x1b[0m", 4);
                 if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
             }
+            if (E.mc_active && w == E.cur_win && is_mc_cursor_at(b, filerow, l->len) && printed_cols < text_cols) {
+                ab_append(ab, "\x1b[48;5;212;38;5;232;1m \x1b[0m", 27);
+                if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                printed_cols++;
+            }
             for (int k = printed_cols; k < text_cols; k++) {
                 ab_append(ab, " ", 1);
             }
@@ -5560,8 +6021,12 @@ static void render_window(ABuf *ab, WinNode *node) {
         mcol = "\x1b[48;5;238;38;5;248m";
     }
 
-    char mode_seg[32], file_seg[256], right_st[64];
-    snprintf(mode_seg, sizeof(mode_seg), " %s ", mstr);
+    char mode_seg[48], file_seg[256], right_st[64];
+    if (active_ed && E.mc_active && b->num_marks > 0) {
+        snprintf(mode_seg, sizeof(mode_seg), " %s [MC:%zu] ", mstr, b->num_marks);
+    } else {
+        snprintf(mode_seg, sizeof(mode_seg), " %s ", mstr);
+    }
     const char *fname = (b->filename && b->filename[0]) ? b->filename : "[No Name]";
     if (b->git_branch[0]) snprintf(file_seg, sizeof(file_seg), " (%s) %s%s", b->git_branch, fname, b->dirty ? " [+]" : "");
     else snprintf(file_seg, sizeof(file_seg), " %s%s", fname, b->dirty ? " [+]" : "");
@@ -6658,7 +7123,9 @@ static const char *const help_lines[] = {
     "  :/old/new               Replace all occurrences in file",
     "",
     "=== MARKS, TREE, TERMINAL & COMMANDS ===",
-    "  .                       Add bookmark mark at cursor",
+    "  . / Space a             Add bookmark mark at cursor",
+    "  Space s                 Toggle multicursor mode on all marks",
+    "  Space d                 Clear all marks",
     "  Ctrl+U                  Marks menu (l/Enter jump, h del, Ctrl+X clear)",
     "  Ctrl+N                  Toggle file tree (Normal mode only)",
     "  Ctrl+D                  Toggle right terminal (Normal mode only)",
@@ -8477,6 +8944,18 @@ static void process_insert_key(int key) {
             break;
         case BIND_MODE_NORMAL:
             E.comp_open = false;
+            if (E.mc_active && w->buf->num_marks > 0) {
+                for (size_t i = 0; i < w->buf->num_marks; i++) {
+                    if (w->buf->marks[i].row < w->buf->num_lines && w->buf->marks[i].col > 0) {
+                        w->buf->marks[i].col = utf8_prev(w->buf->lines[w->buf->marks[i].row].data, w->buf->marks[i].col);
+                    }
+                }
+                mc_clamp_and_dedup(w->buf, MODE_NORMAL);
+                E.mode = MODE_NORMAL;
+                mc_sync_primary(w);
+                lsp_did_change(w->buf);
+                break;
+            }
             if (E.vblock_insert_active) {
                 E.vblock_insert_active = false;
                 if (w->row == E.vblock_ins_sr && w->col > E.vblock_ins_byte &&
@@ -8531,56 +9010,92 @@ static void process_insert_key(int key) {
             break;
         case BIND_INS_LEFT:
         case KEY_ARROW_LEFT:
-            move_left(w, MODE_INSERT);
-            comp_update_path_insert();
+            if (E.mc_active && w->buf->num_marks > 0) {
+                mc_move_all(w->buf, 'h', MODE_INSERT);
+                mc_sync_primary(w);
+            } else {
+                move_left(w, MODE_INSERT);
+                comp_update_path_insert();
+            }
             break;
         case BIND_INS_DOWN:
-            if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + 1) % E.comp_count;
-            else move_down(w, MODE_INSERT);
-            break;
         case KEY_ARROW_DOWN:
             if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + 1) % E.comp_count;
-            else move_down(w, MODE_INSERT);
+            else if (E.mc_active && w->buf->num_marks > 0) {
+                mc_move_all(w->buf, 'j', MODE_INSERT);
+                mc_sync_primary(w);
+            } else move_down(w, MODE_INSERT);
             break;
         case BIND_INS_UP:
-            if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + E.comp_count - 1) % E.comp_count;
-            else move_up(w, MODE_INSERT);
-            break;
         case KEY_ARROW_UP:
             if (E.comp_open && E.comp_count > 0) E.comp_sel = (E.comp_sel + E.comp_count - 1) % E.comp_count;
-            else move_up(w, MODE_INSERT);
+            else if (E.mc_active && w->buf->num_marks > 0) {
+                mc_move_all(w->buf, 'k', MODE_INSERT);
+                mc_sync_primary(w);
+            } else move_up(w, MODE_INSERT);
             break;
         case BIND_INS_RIGHT_OR_ACCEPT:
             if (E.comp_open && E.comp_count > 0) {
                 comp_accept();
+            } else if (E.mc_active && w->buf->num_marks > 0) {
+                mc_move_all(w->buf, 'l', MODE_INSERT);
+                mc_sync_primary(w);
             } else {
                 move_right(w, MODE_INSERT);
                 comp_update_path_insert();
             }
             break;
         case KEY_ARROW_RIGHT:
-            move_right(w, MODE_INSERT);
-            comp_update_path_insert();
+            if (E.mc_active && w->buf->num_marks > 0) {
+                mc_move_all(w->buf, 'l', MODE_INSERT);
+                mc_sync_primary(w);
+            } else {
+                move_right(w, MODE_INSERT);
+                comp_update_path_insert();
+            }
             break;
         case KEY_HOME:
-            w->col = 0;
-            w->pref_col = 0;
-            comp_update_path_insert();
+            if (E.mc_active && w->buf->num_marks > 0) {
+                mc_move_all(w->buf, '0', MODE_INSERT);
+                mc_sync_primary(w);
+            } else {
+                w->col = 0;
+                w->pref_col = 0;
+                comp_update_path_insert();
+            }
             break;
         case KEY_END:
-            w->col = w->buf->lines[w->row].len;
-            w->pref_col = w->col;
-            comp_update_path_insert();
+            if (E.mc_active && w->buf->num_marks > 0) {
+                mc_move_all(w->buf, '$', MODE_INSERT);
+                mc_sync_primary(w);
+            } else {
+                w->col = w->buf->lines[w->row].len;
+                w->pref_col = w->col;
+                comp_update_path_insert();
+            }
             break;
         case KEY_ENTER:
             if (E.comp_open && E.comp_count > 0) comp_accept();
-            else insert_newline_at_cursor();
+            else if (E.mc_active && w->buf->num_marks > 0) {
+                mc_insert_newline(w->buf);
+                mc_sync_primary(w);
+            } else insert_newline_at_cursor();
             break;
         case KEY_BACKSPACE:
-            insert_backspace();
-            comp_update_path_insert();
+            if (E.mc_active && w->buf->num_marks > 0) {
+                mc_backspace(w->buf);
+                mc_sync_primary(w);
+            } else {
+                insert_backspace();
+                comp_update_path_insert();
+            }
             break;
         case KEY_DEL: {
+            if (E.mc_active && w->buf->num_marks > 0) {
+                mc_delete_forward(w->buf);
+                mc_sync_primary(w);
+                break;
+            }
             Line *l = &w->buf->lines[w->row];
             if (w->col < l->len) {
                 size_t nc = utf8_next(l->data, l->len, w->col);
@@ -8596,40 +9111,66 @@ static void process_insert_key(int key) {
             break;
         }
         case BIND_INS_DEL_WORD_BACK:
-            insert_delete_word_back();
-            comp_update_path_insert();
+            if (E.mc_active && w->buf->num_marks > 0) {
+                mc_delete_word_back(w->buf);
+                mc_sync_primary(w);
+            } else {
+                insert_delete_word_back();
+                comp_update_path_insert();
+            }
             break;
         case BIND_INS_DEL_WORD_FWD:
-            delete_word_forward();
-            comp_update_path_insert();
+            if (E.mc_active && w->buf->num_marks > 0) {
+                mc_delete_word_forward(w->buf);
+                mc_sync_primary(w);
+            } else {
+                delete_word_forward();
+                comp_update_path_insert();
+            }
             break;
         case BIND_INS_UNDO:
             buffer_undo(w);
             clamp_cursor(w, MODE_INSERT);
+            if (E.mc_active) mc_clamp_and_dedup(w->buf, MODE_INSERT);
             E.comp_open = false;
             break;
         case BIND_INS_REDO:
             buffer_redo(w);
             clamp_cursor(w, MODE_INSERT);
+            if (E.mc_active) mc_clamp_and_dedup(w->buf, MODE_INSERT);
             E.comp_open = false;
             break;
         case KEY_TAB:
             if (E.comp_open && E.comp_count > 0) comp_accept();
-            else insert_char_at_cursor('\t');
+            else if (E.mc_active && w->buf->num_marks > 0) {
+                mc_insert_bytes(w->buf, "\t", 1);
+                mc_sync_primary(w);
+            } else insert_char_at_cursor('\t');
             break;
         default:
             if (key >= KEY_UNICODE_BASE && key <= KEY_UNICODE_BASE + 0x10FFFF) {
                 char u8[5];
                 size_t ulen = encode_utf8_cp((uint32_t)(key - KEY_UNICODE_BASE), u8);
                 if (ulen > 0) {
-                    line_insert_bytes(&w->buf->lines[w->row], w->col, u8, ulen);
-                    w->col += ulen;
-                    w->pref_col = w->col;
-                    w->buf->dirty = true;
-                    w->buf->edit_seq++;
-                    comp_update_path_insert();
+                    if (E.mc_active && w->buf->num_marks > 0) {
+                        mc_insert_bytes(w->buf, u8, ulen);
+                        mc_sync_primary(w);
+                    } else {
+                        line_insert_bytes(&w->buf->lines[w->row], w->col, u8, ulen);
+                        w->col += ulen;
+                        w->pref_col = w->col;
+                        w->buf->dirty = true;
+                        w->buf->edit_seq++;
+                        comp_update_path_insert();
+                    }
                 }
             } else if (key >= 32 && key < 256 && key != 127) {
+                if (E.mc_active && w->buf->num_marks > 0) {
+                    char ch = (char)key;
+                    mc_insert_bytes(w->buf, &ch, 1);
+                    mc_sync_primary(w);
+                    break;
+                }
                 Line *l = &w->buf->lines[w->row];
                 char ch = (char)key;
                 if (ch == '}' && w->col > 0) {
@@ -9097,6 +9638,24 @@ static void process_normal_or_visual_key(int key) {
                 win_split(SPLIT_H, NULL);
                 return;
             }
+            if (key == BIND_SPC_MARK_ADD) {
+                clear_pending();
+                buffer_add_mark(b, w->row, w->col);
+                return;
+            }
+            if (key == BIND_SPC_MULTICURSOR) {
+                clear_pending();
+                mc_toggle(w);
+                return;
+            }
+            if (key == BIND_SPC_MARKS_CLEAR) {
+                clear_pending();
+                size_t old_cnt = b->num_marks;
+                buffer_clear_marks(b);
+                E.mc_active = false;
+                set_status(false, "Cleared %zu mark%s", old_cnt, old_cnt == 1 ? "" : "s");
+                return;
+            }
             E.space_seq = 0;
         } else if (sp == 2) {
             E.space_seq = 0;
@@ -9350,6 +9909,143 @@ static void process_normal_or_visual_key(int key) {
     }
 
     size_t sr = w->row, sc = w->col;
+
+    if (E.mc_active && E.mode == MODE_NORMAL && E.op_char == 0 && E.motion_prefix == 0 && b->num_marks > 0) {
+        if (key == BIND_MOVE_LEFT || key == KEY_ARROW_LEFT) {
+            for (int i = 0; i < eff_count; i++) mc_move_all(b, 'h', MODE_NORMAL);
+            mc_sync_primary(w);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_MOVE_DOWN || key == KEY_ARROW_DOWN) {
+            for (int i = 0; i < eff_count; i++) mc_move_all(b, 'j', MODE_NORMAL);
+            mc_sync_primary(w);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_MOVE_UP || key == KEY_ARROW_UP) {
+            for (int i = 0; i < eff_count; i++) mc_move_all(b, 'k', MODE_NORMAL);
+            mc_sync_primary(w);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_MOVE_RIGHT || key == KEY_ARROW_RIGHT) {
+            for (int i = 0; i < eff_count; i++) mc_move_all(b, 'l', MODE_NORMAL);
+            mc_sync_primary(w);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_LINE_START || key == BIND_LINE_START_TAB || key == KEY_HOME) {
+            mc_move_all(b, '0', MODE_NORMAL);
+            mc_sync_primary(w);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_FIRST_NONBLANK || key == BIND_FIRST_NONBLANK_ALT) {
+            mc_move_all(b, '^', MODE_NORMAL);
+            mc_sync_primary(w);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_LINE_END || key == BIND_LINE_END_ALT || key == KEY_END) {
+            mc_move_all(b, '$', MODE_NORMAL);
+            mc_sync_primary(w);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_WORD_FWD) {
+            for (int i = 0; i < eff_count; i++) mc_move_all(b, 'w', MODE_NORMAL);
+            mc_sync_primary(w);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_WORD_BACK) {
+            for (int i = 0; i < eff_count; i++) mc_move_all(b, 'b', MODE_NORMAL);
+            mc_sync_primary(w);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_WORD_END) {
+            for (int i = 0; i < eff_count; i++) mc_move_all(b, 'e', MODE_NORMAL);
+            mc_sync_primary(w);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_MODE_INSERT) {
+            clear_pending();
+            buffer_push_undo(b, w->row, w->col);
+            mc_clamp_and_dedup(b, MODE_INSERT);
+            E.mode = MODE_INSERT;
+            mc_sync_primary(w);
+            return;
+        }
+        if (key == BIND_MODE_APPEND) {
+            clear_pending();
+            buffer_push_undo(b, w->row, w->col);
+            for (size_t i = 0; i < b->num_marks; i++) {
+                if (b->marks[i].row < b->num_lines) {
+                    Line *l = &b->lines[b->marks[i].row];
+                    if (l->len > 0 && b->marks[i].col < l->len) {
+                        b->marks[i].col = utf8_next(l->data, l->len, b->marks[i].col);
+                    }
+                }
+            }
+            mc_clamp_and_dedup(b, MODE_INSERT);
+            E.mode = MODE_INSERT;
+            mc_sync_primary(w);
+            return;
+        }
+        if (key == BIND_MODE_INSERT_BOL) {
+            clear_pending();
+            buffer_push_undo(b, w->row, w->col);
+            mc_move_all(b, '^', MODE_INSERT);
+            E.mode = MODE_INSERT;
+            mc_sync_primary(w);
+            return;
+        }
+        if (key == BIND_MODE_APPEND_EOL) {
+            clear_pending();
+            buffer_push_undo(b, w->row, w->col);
+            mc_move_all(b, '$', MODE_INSERT);
+            E.mode = MODE_INSERT;
+            mc_sync_primary(w);
+            return;
+        }
+        if (key == BIND_DEL_CHAR) {
+            buffer_push_undo(b, w->row, w->col);
+            for (int i = 0; i < eff_count; i++) mc_delete_forward(b);
+            mc_clamp_and_dedup(b, MODE_NORMAL);
+            mc_sync_primary(w);
+            lsp_did_change(b);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_SUB_CHAR) {
+            buffer_push_undo(b, w->row, w->col);
+            for (int i = 0; i < eff_count; i++) mc_delete_forward(b);
+            E.mode = MODE_INSERT;
+            mc_clamp_and_dedup(b, MODE_INSERT);
+            mc_sync_primary(w);
+            clear_pending();
+            return;
+        }
+        if (key == BIND_DEL_WORD_BACK) {
+            clear_pending();
+            buffer_push_undo(b, w->row, w->col);
+            mc_delete_word_back(b);
+            mc_clamp_and_dedup(b, MODE_NORMAL);
+            mc_sync_primary(w);
+            return;
+        }
+        if (key == BIND_DEL_WORD_FWD) {
+            clear_pending();
+            buffer_push_undo(b, w->row, w->col);
+            mc_delete_word_forward(b);
+            mc_clamp_and_dedup(b, MODE_NORMAL);
+            mc_sync_primary(w);
+            return;
+        }
+    }
 
     switch (key) {
         case BIND_COPY_FILE:
