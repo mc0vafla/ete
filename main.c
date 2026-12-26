@@ -1508,6 +1508,14 @@ static bool is_mc_cursor_at(const Buffer *b, size_t row, size_t col) {
     return false;
 }
 
+static bool is_mc_mark_at(const Buffer *b, size_t row, size_t col) {
+    if (E.mc_active || !b) return false;
+    for (size_t i = 0; i < b->num_mc_marks; i++) {
+        if (b->mc_marks[i].row == row && b->mc_marks[i].col == col) return true;
+    }
+    return false;
+}
+
 static size_t max_col_for_mode(const Line *l, EditorMode mode);
 
 static void mc_clamp_and_dedup(Buffer *b, EditorMode mode) {
@@ -6907,6 +6915,7 @@ static void render_window(ABuf *ab, WinNode *node) {
                             in_sel = false;
                         }
                         bool mc_cur = (s == 0 && E.mc_active && w == E.cur_win && is_mc_cursor_at(b, filerow, i));
+                        bool mc_mk = (s == 0 && !E.mc_active && w == E.cur_win && is_mc_mark_at(b, filerow, i));
                         bool mc_bar = (mc_cur && E.mode == MODE_INSERT && !(filerow == w->row && i == w->col));
                         bool mc_blk = (mc_cur && E.mode != MODE_INSERT);
                         if (mc_bar) {
@@ -6914,9 +6923,10 @@ static void render_window(ABuf *ab, WinNode *node) {
                             if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                         } else {
                             if (mc_blk) ab_append(ab, "\x1b[48;5;212;38;5;232;1m", 22);
+                            else if (mc_mk) ab_append(ab, "\x1b[48;5;35;38;5;232;1m", 21);
                             else if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
                             ab_append(ab, " ", 1);
-                            if (mc_blk || (!sel && hl)) {
+                            if (mc_blk || mc_mk || (!sel && hl)) {
                                 ab_append(ab, "\x1b[0m", 4);
                                 if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                             }
@@ -6951,6 +6961,7 @@ static void render_window(ABuf *ab, WinNode *node) {
                         in_sel = false;
                     }
                     bool mc_cur = (E.mc_active && w == E.cur_win && is_mc_cursor_at(b, filerow, i));
+                    bool mc_mk = (!E.mc_active && w == E.cur_win && is_mc_mark_at(b, filerow, i));
                     bool mc_bar = (mc_cur && E.mode == MODE_INSERT && !(filerow == w->row && i == w->col));
                     bool mc_blk = (mc_cur && E.mode != MODE_INSERT);
                     bool mc_bar_space = (mc_bar && next_i - i == 1 && l->data[i] == ' ');
@@ -6960,6 +6971,7 @@ static void render_window(ABuf *ab, WinNode *node) {
                     } else {
                         if (mc_blk) ab_append(ab, "\x1b[48;5;212;38;5;232;1m", 22);
                         else if (mc_bar) ab_append(ab, "\x1b[48;5;211;38;5;232;1m", 22);
+                        else if (mc_mk) ab_append(ab, "\x1b[48;5;35;38;5;232;1m", 21);
                         else if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
                         else if (!sel && cur_col) ab_append(ab, cur_col, cur_col_len);
                         if (next_i - i == 1 && (((unsigned char)l->data[i] < 0x20) || (unsigned char)l->data[i] == 0x7f)) {
@@ -6967,7 +6979,7 @@ static void render_window(ABuf *ab, WinNode *node) {
                         } else {
                             ab_append(ab, l->data + i, next_i - i);
                         }
-                        if (mc_blk || mc_bar || (!sel && (hl || cur_col))) {
+                        if (mc_blk || mc_bar || mc_mk || (!sel && (hl || cur_col))) {
                             ab_append(ab, "\x1b[0m", 4);
                             if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                         }
@@ -7048,6 +7060,10 @@ static void render_window(ABuf *ab, WinNode *node) {
                     if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                     printed_cols++;
                 }
+            } else if (!E.mc_active && w == E.cur_win && is_mc_mark_at(b, filerow, l->len) && printed_cols < text_cols) {
+                ab_append(ab, "\x1b[48;5;35;38;5;232;1m \x1b[0m", 26);
+                if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
+                printed_cols++;
             }
             for (int k = printed_cols; k < text_cols; k++) {
                 ab_append(ab, " ", 1);
