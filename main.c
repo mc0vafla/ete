@@ -2668,7 +2668,7 @@ static void mc_visual_rows_op(Buffer *b, int op) {
             }
         }
         b->dirty = true; b->edit_seq++;
-    } else if (op == 'C') { 
+    } else if (op == 'C') { /* gc comment toggle */
         const char *pref = "// ", *suff = "";
         get_comment_syntax(b, &pref, &suff);
         size_t pref_len = strlen(pref), suff_len = strlen(suff);
@@ -2826,7 +2826,7 @@ static void mc_visual_op(Buffer *b, int op) {
                 b->mc_marks[mi].row = sr;
                 b->mc_marks[mi].col = bs;
             }
-        } else { 
+        } else { /* MODE_VISUAL */
             size_t sr = 0, sc = 0, er = 0, ec = 0;
             mc_mark_char_bounds(&b->mc_marks[mi], &sr, &sc, &er, &ec);
             if (sr >= b->num_lines) continue;
@@ -6289,6 +6289,27 @@ static const char *syntax_color_at(FileLang lang, const Line *l, size_t i,
     return NULL;
 }
 
+static bool cmd_is_sub_preview(void) {
+    if (E.mode != MODE_COMMAND) return false;
+    const char *p = E.cmd_buf;
+    while (*p == ' ') p++;
+    if (p[0] == '/') return true;
+    if (strncmp(p, "%s", 2) == 0 && p[2] != '\0' && !isalnum((unsigned char)p[2])) return true;
+    if (p[0] == 's' && p[1] != '\0' && !isalnum((unsigned char)p[1]) && strncmp(p, "sp", 2) != 0) return true;
+    return false;
+}
+
+static EditorMode effective_visual_mode(void) {
+    if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE || E.mode == MODE_VISUAL_BLOCK) {
+        return E.mode;
+    }
+    if (E.mode == MODE_COMMAND &&
+        (E.prev_mode == MODE_VISUAL || E.prev_mode == MODE_VISUAL_LINE || E.prev_mode == MODE_VISUAL_BLOCK)) {
+        return E.prev_mode;
+    }
+    return MODE_NORMAL;
+}
+
 static void get_active_highlight_pattern(char *out, size_t cap, bool *is_regex) {
     out[0] = '\0';
     *is_regex = false;
@@ -6340,6 +6361,7 @@ static size_t line_byte_to_vcol(const Line *l, size_t byte_col) {
 }
 
 static void preview_jump_to_match_if_hidden(void) {
+    if (E.mode == MODE_COMMAND && cmd_is_sub_preview() && effective_visual_mode() != MODE_NORMAL) return;
     char pat[512];
     bool is_re = false;
     get_active_highlight_pattern(pat, sizeof(pat), &is_re);
@@ -6426,16 +6448,17 @@ static int gutter_width(const Buffer *b) {
 
 static bool is_cell_selected(const WinNode *w, size_t r, size_t c) {
     if (w != E.cur_win) return false;
+    EditorMode vmode = effective_visual_mode();
     if (E.mc_active && w->buf && w->buf->num_mc_marks > 0 &&
-        (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE || E.mode == MODE_VISUAL_BLOCK)) {
+        (vmode == MODE_VISUAL || vmode == MODE_VISUAL_LINE || vmode == MODE_VISUAL_BLOCK)) {
         Buffer *b = w->buf;
         for (size_t i = 0; i < b->num_mc_marks; i++) {
             const Mark *m = &b->mc_marks[i];
-            if (E.mode == MODE_VISUAL_LINE) {
+            if (vmode == MODE_VISUAL_LINE) {
                 size_t r1 = m->vis_row, r2 = m->row;
                 if (r1 > r2) { size_t t = r1; r1 = r2; r2 = t; }
                 if (r >= r1 && r <= r2) return true;
-            } else if (E.mode == MODE_VISUAL) {
+            } else if (vmode == MODE_VISUAL) {
                 size_t sr = 0, sc = 0, er = 0, ec = 0;
                 mc_mark_char_bounds(m, &sr, &sc, &er, &ec);
                 if (r < sr || r > er) continue;
@@ -6443,7 +6466,7 @@ static bool is_cell_selected(const WinNode *w, size_t r, size_t c) {
                 else if (r == sr) { if (c >= sc) return true; }
                 else if (r == er) { if (c <= ec) return true; }
                 else return true;
-            } else if (E.mode == MODE_VISUAL_BLOCK) {
+            } else if (vmode == MODE_VISUAL_BLOCK) {
                 size_t sr = 0, er = 0, svc = 0, evc = 0;
                 mc_mark_block_bounds(b, m, &sr, &er, &svc, &evc);
                 if (r < sr || r > er) continue;
@@ -6457,12 +6480,12 @@ static bool is_cell_selected(const WinNode *w, size_t r, size_t c) {
         }
         return false;
     }
-    if (E.mode == MODE_VISUAL_LINE) {
+    if (vmode == MODE_VISUAL_LINE) {
         size_t sr, er;
         visual_line_bounds(&sr, &er);
         return r >= sr && r <= er;
     }
-    if (E.mode == MODE_VISUAL) {
+    if (vmode == MODE_VISUAL) {
         size_t sr, sc, er, ec;
         visual_char_bounds(&sr, &sc, &er, &ec);
         if (r < sr || r > er) return false;
@@ -6471,7 +6494,7 @@ static bool is_cell_selected(const WinNode *w, size_t r, size_t c) {
         if (r == er) return c <= ec;
         return true;
     }
-    if (E.mode == MODE_VISUAL_BLOCK) {
+    if (vmode == MODE_VISUAL_BLOCK) {
         size_t sr, er, svc, evc;
         visual_block_bounds(&sr, &er, &svc, &evc);
         if (r < sr || r > er) return false;
@@ -6793,12 +6816,24 @@ static void render_window(ABuf *ab, WinNode *node) {
     bool hl_icase = true;
     if (w == E.cur_win) {
         get_active_highlight_pattern(hl_pat, sizeof(hl_pat), &hl_re_mode);
-        (void)hl_re_mode;
         if (hl_pat[0] != '\0') {
             has_hl = true;
             hl_pat_len = strlen(hl_pat);
             hl_icase = pat_is_icase(hl_pat);
         }
+    }
+    EditorMode vmode = (w == E.cur_win) ? effective_visual_mode() : MODE_NORMAL;
+    bool sub_vis_preview = (w == E.cur_win && E.mode == MODE_COMMAND && hl_re_mode && vmode != MODE_NORMAL);
+    size_t vis_rs = 0, vis_re = 0, vis_sc = 0, vis_ec = 0, vis_svc = 0, vis_evc = 0;
+    if (sub_vis_preview) {
+        if (vmode == MODE_VISUAL_LINE) {
+            visual_line_bounds(&vis_rs, &vis_re);
+        } else if (vmode == MODE_VISUAL) {
+            visual_char_bounds(&vis_rs, &vis_sc, &vis_re, &vis_ec);
+        } else if (vmode == MODE_VISUAL_BLOCK) {
+            visual_block_bounds(&vis_rs, &vis_re, &vis_svc, &vis_evc);
+        }
+        if (vis_re >= b->num_lines) vis_re = b->num_lines - 1;
     }
     FileLang lang = detect_buf_lang(b);
 
@@ -6820,16 +6855,40 @@ static void render_window(ABuf *ab, WinNode *node) {
         size_t hl_spans[64][2];
         int hl_count = 0;
         if (has_hl) {
-            size_t hoff = 0, ms = 0, me = 0;
-            while (hoff <= l->len && hl_count < 64 &&
-                   find_in_line_n(l->data, l->len, hoff, hl_pat, hl_pat_len, hl_icase, &ms, &me)) {
-                if (me > ms) {
-                    hl_spans[hl_count][0] = ms;
-                    hl_spans[hl_count][1] = me;
-                    hl_count++;
-                    hoff = me;
-                } else {
-                    hoff = ms + 1;
+            bool skip_hl = false;
+            size_t col_min = 0, col_max = l->len;
+            if (sub_vis_preview) {
+                if (filerow < vis_rs || filerow > vis_re) {
+                    skip_hl = true;
+                } else if (vmode == MODE_VISUAL) {
+                    if (filerow == vis_rs) col_min = vis_sc;
+                    if (filerow == vis_re) {
+                        col_max = (vis_ec < l->len) ? utf8_next(l->data, l->len, vis_ec) : l->len;
+                    }
+                } else if (vmode == MODE_VISUAL_BLOCK) {
+                    line_vcol_span(l, vis_svc, vis_evc, &col_min, &col_max);
+                    if (col_min >= col_max) skip_hl = true;
+                }
+            }
+            if (!skip_hl) {
+                size_t hoff = 0, ms = 0, me = 0;
+                while (hoff <= l->len && hl_count < 64 &&
+                       find_in_line_n(l->data, l->len, hoff, hl_pat, hl_pat_len, hl_icase, &ms, &me)) {
+                    if (sub_vis_preview) {
+                        if (me > col_max) break;
+                        if (ms < col_min) {
+                            hoff = (ms < l->len) ? utf8_next(l->data, l->len, ms) : (ms + 1);
+                            continue;
+                        }
+                    }
+                    if (me > ms) {
+                        hl_spans[hl_count][0] = ms;
+                        hl_spans[hl_count][1] = me;
+                        hl_count++;
+                        hoff = me;
+                    } else {
+                        hoff = ms + 1;
+                    }
                 }
             }
         }
@@ -6966,9 +7025,9 @@ static void render_window(ABuf *ab, WinNode *node) {
                         } else {
                             if (mc_blk) ab_append(ab, "\x1b[48;5;212;38;5;232;1m", 22);
                             else if (mc_mk) ab_append(ab, "\x1b[48;5;35;38;5;232;1m", 21);
-                            else if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
+                            else if (hl && (!sel || sub_vis_preview)) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
                             ab_append(ab, " ", 1);
-                            if (mc_blk || mc_mk || (!sel && hl)) {
+                            if (mc_blk || mc_mk || (hl && (!sel || sub_vis_preview))) {
                                 ab_append(ab, "\x1b[0m", 4);
                                 if (in_sel) ab_append(ab, "\x1b[48;5;24;38;5;255m", 19);
                                 else if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
@@ -7015,14 +7074,14 @@ static void render_window(ABuf *ab, WinNode *node) {
                         if (mc_blk) ab_append(ab, "\x1b[48;5;212;38;5;232;1m", 22);
                         else if (mc_bar) ab_append(ab, "\x1b[48;5;211;38;5;232;1m", 22);
                         else if (mc_mk) ab_append(ab, "\x1b[48;5;35;38;5;232;1m", 21);
-                        else if (!sel && hl) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
+                        else if (hl && (!sel || sub_vis_preview)) ab_append(ab, "\x1b[48;5;220;38;5;232;1m", 22);
                         else if (!sel && cur_col) ab_append(ab, cur_col, cur_col_len);
                         if (next_i - i == 1 && (((unsigned char)l->data[i] < 0x20) || (unsigned char)l->data[i] == 0x7f)) {
                             ab_append(ab, ".", 1);
                         } else {
                             ab_append(ab, l->data + i, next_i - i);
                         }
-                        if (mc_blk || mc_bar || mc_mk || (!sel && (hl || cur_col))) {
+                        if (mc_blk || mc_bar || mc_mk || (hl && (!sel || sub_vis_preview)) || (!sel && cur_col)) {
                             ab_append(ab, "\x1b[0m", 4);
                             if (in_sel) ab_append(ab, "\x1b[48;5;24;38;5;255m", 19);
                             else if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
@@ -7077,12 +7136,12 @@ static void render_window(ABuf *ab, WinNode *node) {
                 if ((gw) > 0) ab_append_spaces(ab, (size_t)(gw));
             }
             bool vblock_empty_sel = false;
-            if (w == E.cur_win && E.mode == MODE_VISUAL_BLOCK && printed_cols == 0) {
+            if (w == E.cur_win && vmode == MODE_VISUAL_BLOCK && printed_cols == 0) {
                 size_t sr = 0, er = 0, svc = 0, evc = 0;
                 visual_block_bounds(&sr, &er, &svc, &evc);
                 if (filerow >= sr && filerow <= er && svc == 0) vblock_empty_sel = true;
             }
-            if (w == E.cur_win && ((E.mode == MODE_VISUAL_LINE && is_cell_selected(w, filerow, 0) && printed_cols == 0) || vblock_empty_sel)) {
+            if (w == E.cur_win && ((vmode == MODE_VISUAL_LINE && is_cell_selected(w, filerow, 0) && printed_cols == 0) || vblock_empty_sel)) {
                 ab_append(ab, "\x1b[48;5;24;38;5;255m \x1b[0m", 24);
                 if (is_cur_line) ab_append(ab, line_bg, line_bg_len);
                 printed_cols = 1;
@@ -12359,4 +12418,3 @@ int main(int argc, char **argv) {
     disable_raw_mode();
     return 0;
 }
-
