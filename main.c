@@ -175,9 +175,15 @@
 #define BIND_MARKS_JUMP          'l'
 #define BIND_MARKS_DEL           'h'
 
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
+#ifndef _XOPEN_SOURCE
 #define _XOPEN_SOURCE 600
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <ctype.h>
 #include <errno.h>
@@ -399,6 +405,14 @@ typedef struct {
     size_t cmd_len;
     char search_query[512];
     bool search_hl_active;
+    bool search_in_vis;
+    EditorMode search_vis_mode;
+    size_t search_vis_rs;
+    size_t search_vis_re;
+    size_t search_vis_sc;
+    size_t search_vis_ec;
+    size_t search_vis_svc;
+    size_t search_vis_evc;
     size_t search_orig_row;
     size_t search_orig_col;
     size_t search_orig_row_off;
@@ -5111,17 +5125,125 @@ static bool find_in_line(const char *line, size_t start_off, const char *pat,
     return find_in_line_n(line, strlen(line), start_off, pat, strlen(pat), icase, out_start, out_end);
 }
 
+static bool search_line_bounds(const Line *l, size_t r, EditorMode vmode,
+                               size_t rs, size_t re, size_t sc, size_t ec,
+                               size_t svc, size_t evc,
+                               size_t *out_min, size_t *out_max) {
+    if (r < rs || r > re) return false;
+    size_t col_min = 0, col_max = l->len;
+    if (vmode == MODE_VISUAL) {
+        if (r == rs) col_min = sc;
+        if (r == re) {
+            col_max = (ec < l->len) ? utf8_next(l->data, l->len, ec) : l->len;
+        }
+    } else if (vmode == MODE_VISUAL_BLOCK) {
+        line_vcol_span(l, svc, evc, &col_min, &col_max);
+        if (col_min >= col_max) return false;
+    }
+    *out_min = col_min;
+    *out_max = col_max;
+    return true;
+}
+
 static void perform_search(const char *pat, bool forward) {
     if (!pat || !pat[0]) return;
     E.search_hl_active = true;
     WinNode *w = E.cur_win;
     Buffer *b = w->buf;
 
-    size_t start_r = w->row;
     size_t total = b->num_lines;
+    if (total == 0) {
+        set_status(true, "E486: Pattern not found: %s", pat);
+        return;
+    }
     size_t pat_len = strlen(pat);
     bool icase = pat_is_icase(pat);
 
+    if (E.search_in_vis) {
+        size_t rs = E.search_vis_rs;
+        size_t re = E.search_vis_re;
+        if (rs >= total) {
+            set_status(true, "E486: Pattern not found: %s", pat);
+            return;
+        }
+        if (re >= total) re = total - 1;
+        if (rs > re) {
+            size_t t = rs; rs = re; re = t;
+        }
+        size_t span = re - rs + 1;
+        size_t start_r = w->row;
+        if (start_r < rs) start_r = rs;
+        if (start_r > re) start_r = re;
+        bool cur_in_range = (w->row >= rs && w->row <= re);
+
+        if (forward) {
+            for (size_t step = 0; step <= span; step++) {
+                size_t r = rs + ((start_r - rs + step) % span);
+                Line *l = &b->lines[r];
+                size_t col_min = 0, col_max = l->len;
+                if (!search_line_bounds(l, r, E.search_vis_mode, rs, re,
+                                        E.search_vis_sc, E.search_vis_ec,
+                                        E.search_vis_svc, E.search_vis_evc,
+                                        &col_min, &col_max)) continue;
+                size_t off = (step == 0 && cur_in_range) ? utf8_next(l->data, l->len, w->col) : col_min;
+                if (off < col_min) off = col_min;
+                while (off <= l->len && off <= col_max) {
+                    size_t ms = 0, me = 0;
+                    if (!find_in_line_n(l->data, l->len, off, pat, pat_len, icase, &ms, &me)) break;
+                    if (me > col_max) break;
+                    if (ms < col_min) {
+                        off = (ms < l->len) ? utf8_next(l->data, l->len, ms) : (ms + 1);
+                        continue;
+                    }
+                    w->row = r;
+                    w->col = ms;
+                    w->pref_col = ms;
+                    if (step > 0 && r < start_r) set_status(false, "Search hit BOTTOM, continuing at TOP");
+                    else set_status(false, "/%s", pat);
+                    return;
+                }
+            }
+        } else {
+            for (size_t step = 0; step <= span; step++) {
+                size_t r = rs + ((start_r - rs + span - (step % span)) % span);
+                Line *l = &b->lines[r];
+                size_t col_min = 0, col_max = l->len;
+                if (!search_line_bounds(l, r, E.search_vis_mode, rs, re,
+                                        E.search_vis_sc, E.search_vis_ec,
+                                        E.search_vis_svc, E.search_vis_evc,
+                                        &col_min, &col_max)) continue;
+                size_t limit = (step == 0 && cur_in_range) ? w->col : col_max;
+                if (limit > col_max) limit = col_max;
+                size_t off = col_min;
+                size_t best_s = 0;
+                bool found = false;
+                size_t ms = 0, me = 0;
+                while (off <= limit && find_in_line_n(l->data, l->len, off, pat, pat_len, icase, &ms, &me)) {
+                    if (me > col_max || ms >= limit) break;
+                    if (ms < col_min) {
+                        off = (ms < l->len) ? utf8_next(l->data, l->len, ms) : (ms + 1);
+                        continue;
+                    }
+                    best_s = ms;
+                    found = true;
+                    off = (me > ms) ? me : ms + 1;
+                }
+                if (found) {
+                    w->row = r;
+                    w->col = best_s;
+                    w->pref_col = best_s;
+                    if (step > 0 && r > start_r) set_status(false, "Search hit TOP, continuing at BOTTOM");
+                    else set_status(false, "?%s", pat);
+                    return;
+                }
+            }
+        }
+
+        set_status(true, "E486: Pattern not found: %s", pat);
+        return;
+    }
+
+    size_t start_r = w->row;
     if (forward) {
         for (size_t step = 0; step <= total; step++) {
             size_t r = (start_r + step) % total;
@@ -6413,7 +6535,7 @@ static EditorMode effective_visual_mode(void) {
     if (E.mode == MODE_VISUAL || E.mode == MODE_VISUAL_LINE || E.mode == MODE_VISUAL_BLOCK) {
         return E.mode;
     }
-    if (E.mode == MODE_COMMAND &&
+    if ((E.mode == MODE_COMMAND || E.mode == MODE_SEARCH) &&
         (E.prev_mode == MODE_VISUAL || E.prev_mode == MODE_VISUAL_LINE || E.prev_mode == MODE_VISUAL_BLOCK)) {
         return E.prev_mode;
     }
@@ -6471,7 +6593,7 @@ static size_t line_byte_to_vcol(const Line *l, size_t byte_col) {
 }
 
 static void preview_jump_to_match_if_hidden(void) {
-    if (E.mode == MODE_COMMAND && cmd_is_sub_preview() && effective_visual_mode() != MODE_NORMAL) return;
+    if (((E.mode == MODE_COMMAND && cmd_is_sub_preview()) || E.mode == MODE_SEARCH) && effective_visual_mode() != MODE_NORMAL) return;
     char pat[512];
     bool is_re = false;
     get_active_highlight_pattern(pat, sizeof(pat), &is_re);
@@ -6933,7 +7055,10 @@ static void render_window(ABuf *ab, WinNode *node) {
         }
     }
     EditorMode vmode = (w == E.cur_win) ? effective_visual_mode() : MODE_NORMAL;
-    bool sub_vis_preview = (w == E.cur_win && E.mode == MODE_COMMAND && hl_re_mode && vmode != MODE_NORMAL);
+    bool sub_vis_preview = (w == E.cur_win && ((E.mode == MODE_COMMAND && hl_re_mode) || E.mode == MODE_SEARCH) && vmode != MODE_NORMAL);
+    bool saved_vis_hl = (!sub_vis_preview && w == E.cur_win && E.mode != MODE_COMMAND && E.mode != MODE_SEARCH && E.search_hl_active && E.search_in_vis);
+    bool restrict_hl = sub_vis_preview || saved_vis_hl;
+    EditorMode hl_vmode = sub_vis_preview ? vmode : E.search_vis_mode;
     size_t vis_rs = 0, vis_re = 0, vis_sc = 0, vis_ec = 0, vis_svc = 0, vis_evc = 0;
     if (sub_vis_preview) {
         if (vmode == MODE_VISUAL_LINE) {
@@ -6943,6 +7068,14 @@ static void render_window(ABuf *ab, WinNode *node) {
         } else if (vmode == MODE_VISUAL_BLOCK) {
             visual_block_bounds(&vis_rs, &vis_re, &vis_svc, &vis_evc);
         }
+        if (vis_re >= b->num_lines) vis_re = b->num_lines - 1;
+    } else if (saved_vis_hl) {
+        vis_rs = E.search_vis_rs;
+        vis_re = E.search_vis_re;
+        vis_sc = E.search_vis_sc;
+        vis_ec = E.search_vis_ec;
+        vis_svc = E.search_vis_svc;
+        vis_evc = E.search_vis_evc;
         if (vis_re >= b->num_lines) vis_re = b->num_lines - 1;
     }
     FileLang lang = detect_buf_lang(b);
@@ -6967,24 +7100,18 @@ static void render_window(ABuf *ab, WinNode *node) {
         if (has_hl) {
             bool skip_hl = false;
             size_t col_min = 0, col_max = l->len;
-            if (sub_vis_preview) {
-                if (filerow < vis_rs || filerow > vis_re) {
+            if (restrict_hl) {
+                if (!search_line_bounds(l, filerow, hl_vmode, vis_rs, vis_re,
+                                        vis_sc, vis_ec, vis_svc, vis_evc,
+                                        &col_min, &col_max)) {
                     skip_hl = true;
-                } else if (vmode == MODE_VISUAL) {
-                    if (filerow == vis_rs) col_min = vis_sc;
-                    if (filerow == vis_re) {
-                        col_max = (vis_ec < l->len) ? utf8_next(l->data, l->len, vis_ec) : l->len;
-                    }
-                } else if (vmode == MODE_VISUAL_BLOCK) {
-                    line_vcol_span(l, vis_svc, vis_evc, &col_min, &col_max);
-                    if (col_min >= col_max) skip_hl = true;
                 }
             }
             if (!skip_hl) {
                 size_t hoff = 0, ms = 0, me = 0;
                 while (hoff <= l->len && hl_count < 64 &&
                        find_in_line_n(l->data, l->len, hoff, hl_pat, hl_pat_len, hl_icase, &ms, &me)) {
-                    if (sub_vis_preview) {
+                    if (restrict_hl) {
                         if (me > col_max) break;
                         if (ms < col_min) {
                             hoff = (ms < l->len) ? utf8_next(l->data, l->len, ms) : (ms + 1);
@@ -9942,8 +10069,33 @@ static void process_command_or_search_key(int key) {
             }
             restore_search_orig_pos();
             if (E.tree_open && E.tree_focused) {
+                E.search_in_vis = false;
                 tree_perform_search(E.search_query, true);
             } else {
+                if (E.prev_mode == MODE_VISUAL_LINE ||
+                    E.prev_mode == MODE_VISUAL ||
+                    E.prev_mode == MODE_VISUAL_BLOCK) {
+                    E.search_in_vis = true;
+                    E.search_vis_mode = E.prev_mode;
+                    E.search_vis_rs = 0;
+                    E.search_vis_re = 0;
+                    E.search_vis_sc = 0;
+                    E.search_vis_ec = 0;
+                    E.search_vis_svc = 0;
+                    E.search_vis_evc = 0;
+                    if (E.prev_mode == MODE_VISUAL_LINE) {
+                        visual_line_bounds(&E.search_vis_rs, &E.search_vis_re);
+                    } else if (E.prev_mode == MODE_VISUAL) {
+                        visual_char_bounds(&E.search_vis_rs, &E.search_vis_sc, &E.search_vis_re, &E.search_vis_ec);
+                    } else {
+                        visual_block_bounds(&E.search_vis_rs, &E.search_vis_re, &E.search_vis_svc, &E.search_vis_evc);
+                    }
+                    if (E.cur_win && E.cur_win->buf && E.search_vis_re >= E.cur_win->buf->num_lines) {
+                        E.search_vis_re = E.cur_win->buf->num_lines - 1;
+                    }
+                } else {
+                    E.search_in_vis = false;
+                }
                 perform_search(E.search_query, true);
             }
         }
@@ -11621,6 +11773,7 @@ static void process_normal_or_visual_key(int key) {
         case BIND_MODE_NORMAL:
             clear_pending();
             E.search_hl_active = false;
+            E.search_in_vis = false;
             E.mode = MODE_NORMAL;
             clamp_cursor(w, MODE_NORMAL);
             break;
