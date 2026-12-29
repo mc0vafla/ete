@@ -2668,7 +2668,7 @@ static void mc_visual_rows_op(Buffer *b, int op) {
             }
         }
         b->dirty = true; b->edit_seq++;
-    } else if (op == 'C') { /* gc comment toggle */
+    } else if (op == 'C') { 
         const char *pref = "// ", *suff = "";
         get_comment_syntax(b, &pref, &suff);
         size_t pref_len = strlen(pref), suff_len = strlen(suff);
@@ -2826,7 +2826,7 @@ static void mc_visual_op(Buffer *b, int op) {
                 b->mc_marks[mi].row = sr;
                 b->mc_marks[mi].col = bs;
             }
-        } else { /* MODE_VISUAL */
+        } else { 
             size_t sr = 0, sc = 0, er = 0, ec = 0;
             mc_mark_char_bounds(&b->mc_marks[mi], &sr, &sc, &er, &ec);
             if (sr >= b->num_lines) continue;
@@ -12359,3 +12359,4 @@ int main(int argc, char **argv) {
     disable_raw_mode();
     return 0;
 }
+
