@@ -5110,19 +5110,22 @@ static void execute_substitute(const char *cmd, bool all_lines, bool default_glo
     size_t r_start = all_lines ? 0 : E.cur_win->row;
     size_t r_end = all_lines ? (b->num_lines - 1) : E.cur_win->row;
     bool vis_char = false;
+    bool vis_block = false;
     size_t vis_sc = 0, vis_ec = 0;
+    size_t vis_svc = 0, vis_evc = 0;
     if (E.prev_mode == MODE_VISUAL_LINE) {
         visual_line_bounds(&r_start, &r_end);
         if (r_end >= b->num_lines) r_end = b->num_lines - 1;
     } else if (E.prev_mode == MODE_VISUAL_BLOCK) {
-        size_t svc = 0, evc = 0;
-        visual_block_bounds(&r_start, &r_end, &svc, &evc);
+        visual_block_bounds(&r_start, &r_end, &vis_svc, &vis_evc);
         if (r_end >= b->num_lines) r_end = b->num_lines - 1;
+        vis_block = true;
     } else if (E.prev_mode == MODE_VISUAL) {
         visual_char_bounds(&r_start, &vis_sc, &r_end, &vis_ec);
         if (r_end >= b->num_lines) r_end = b->num_lines - 1;
         vis_char = true;
     }
+    bool limit_cols = vis_char || vis_block;
     size_t repl_len = strlen(repl);
     int total_subs = 0;
     int total_lines = 0;
@@ -5141,6 +5144,9 @@ static void execute_substitute(const char *cmd, bool all_lines, bool default_glo
             if (r == r_end) {
                 col_max = (vis_ec < l->len) ? utf8_next(l->data, l->len, vis_ec) : l->len;
             }
+        } else if (vis_block) {
+            line_vcol_span(l, vis_svc, vis_evc, &col_min, &col_max);
+            if (col_min >= col_max) continue;
         }
         size_t off = 0;
         int line_subs = 0;
@@ -5149,10 +5155,10 @@ static void execute_substitute(const char *cmd, bool all_lines, bool default_glo
         while (off <= l->len) {
             size_t ms, me;
             if (!find_in_line(l->data, off, pat, icase, &ms, &me)) break;
-            if (vis_char) {
+            if (limit_cols) {
                 if (me > col_max) break;
                 if (ms < col_min) {
-                    size_t next_off = (me > ms) ? me : (ms + 1);
+                    size_t next_off = (ms < l->len) ? utf8_next(l->data, l->len, ms) : (ms + 1);
                     if (next_off > off) ab_append(&nb, l->data + off, next_off - off);
                     off = next_off;
                     continue;
