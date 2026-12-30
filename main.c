@@ -470,6 +470,8 @@ typedef struct {
     int term_bg;
     bool term_bold;
     bool term_sync_update;
+    bool term_full_redraw;
+    unsigned char *term_dirty;
     int term_esc_state;
     char term_esc_buf[256];
     size_t term_esc_len;
@@ -557,6 +559,7 @@ static Editor E;
 static ABuf E_render_ab = {0};
 static volatile sig_atomic_t winch_received = 0;
 static void term_poll(void);
+static void term_refresh_only(void);
 static void lsp_poll(void);
 static void editor_refresh_screen(void);
 static void clear_pending(void);
@@ -850,14 +853,15 @@ static int read_key(void) {
             if (errno == EINTR) continue;
             die("select");
         }
-        bool need_redraw = false;
+        bool term_redraw = false;
+        bool full_redraw = false;
         if (E.term_open && E.term_fd >= 0 && FD_ISSET(E.term_fd, &rfds)) {
             term_poll();
-            need_redraw = true;
+            term_redraw = true;
         }
         if (E.lsp_active && E.lsp_from_fd >= 0 && FD_ISSET(E.lsp_from_fd, &rfds)) {
             lsp_poll();
-            need_redraw = true;
+            full_redraw = true;
         }
         if (FD_ISSET(STDIN_FILENO, &rfds)) {
             ssize_t n = read(STDIN_FILENO, &c, 1);
@@ -866,10 +870,12 @@ static int read_key(void) {
         }
         if (ready == 0 && E.term_sync_update) {
             E.term_sync_update = false;
-            need_redraw = true;
+            term_redraw = true;
         }
-        if (need_redraw && !(E.term_open && E.term_sync_update)) {
+        if (full_redraw) {
             editor_refresh_screen();
+        } else if (term_redraw && !(E.term_open && E.term_sync_update)) {
+            term_refresh_only();
         }
     }
 
@@ -7481,17 +7487,23 @@ static void render_window(ABuf *ab, WinNode *node) {
 static void term_clear_cell(int y, int x) {
     if (!E.term_cells || y < 0 || y >= E.term_rows || x < 0 || x >= E.term_cols) return;
     size_t idx = (size_t)y * (size_t)E.term_cols + (size_t)x;
+    if (E.term_cells[idx].ch[0] == ' ' && E.term_cells[idx].ch[1] == '\0' &&
+        E.term_cells[idx].fg == -1 && E.term_cells[idx].bg == -1 &&
+        !E.term_cells[idx].bold && E.term_cells[idx].width == 1) return;
     E.term_cells[idx].ch[0] = ' ';
     E.term_cells[idx].ch[1] = '\0';
     E.term_cells[idx].fg = -1;
     E.term_cells[idx].bg = -1;
     E.term_cells[idx].bold = false;
     E.term_cells[idx].width = 1;
+    if (E.term_dirty) E.term_dirty[y] = 1;
 }
 
 static void term_free_grid(void) {
     free(E.term_cells);
     E.term_cells = NULL;
+    free(E.term_dirty);
+    E.term_dirty = NULL;
 }
 
 static void term_alloc_grid(int rows, int cols) {
@@ -7501,6 +7513,10 @@ static void term_alloc_grid(int rows, int cols) {
     size_t total = (size_t)E.term_rows * (size_t)E.term_cols;
     E.term_cells = calloc(total, sizeof(*E.term_cells));
     if (!E.term_cells) die("calloc");
+    E.term_dirty = malloc((size_t)E.term_rows);
+    if (!E.term_dirty) die("malloc");
+    memset(E.term_dirty, 1, (size_t)E.term_rows);
+    E.term_full_redraw = true;
     for (int y = 0; y < E.term_rows; y++) {
         for (int x = 0; x < E.term_cols; x++) {
             term_clear_cell(y, x);
@@ -7530,6 +7546,7 @@ static void term_close(void) {
         E.term_open = false;
         E.term_focused = false;
         E.term_sync_update = false;
+        E.term_full_redraw = true;
         term_free_grid();
     }
 }
@@ -7548,6 +7565,7 @@ static void term_scroll_up(int count) {
     for (int y = E.term_rows - count; y < E.term_rows; y++) {
         for (int x = 0; x < E.term_cols; x++) term_clear_cell(y, x);
     }
+    if (E.term_dirty) memset(E.term_dirty, 1, (size_t)E.term_rows);
 }
 
 static void term_scroll_down(int count) {
@@ -7564,6 +7582,7 @@ static void term_scroll_down(int count) {
     for (int y = 0; y < count; y++) {
         for (int x = 0; x < E.term_cols; x++) term_clear_cell(y, x);
     }
+    if (E.term_dirty) memset(E.term_dirty, 1, (size_t)E.term_rows);
 }
 
 static unsigned int term_utf8_cp(const char *g, size_t glen) {
@@ -7640,6 +7659,7 @@ static void term_put_glyph(const char *g, size_t glen) {
         E.term_cells[idx + 1].bold = E.term_bold;
         E.term_cells[idx + 1].width = 0;
     }
+    if (E.term_dirty) E.term_dirty[E.term_cy] = 1;
     E.term_cx += w;
 }
 
@@ -7788,6 +7808,7 @@ static void term_exec_csi(char final_ch) {
                 E.term_cells[row_off + (size_t)x] = E.term_cells[row_off + (size_t)(x + cnt)];
             }
             for (int x = E.term_cols - cnt; x < E.term_cols; x++) term_clear_cell(E.term_cy, x);
+            if (E.term_dirty && E.term_cy >= 0 && E.term_cy < E.term_rows) E.term_dirty[E.term_cy] = 1;
             break;
         }
         case '@': {
@@ -7798,6 +7819,7 @@ static void term_exec_csi(char final_ch) {
                 E.term_cells[row_off + (size_t)x] = E.term_cells[row_off + (size_t)(x - cnt)];
             }
             for (int x = E.term_cx; x < E.term_cx + cnt; x++) term_clear_cell(E.term_cy, x);
+            if (E.term_dirty && E.term_cy >= 0 && E.term_cy < E.term_rows) E.term_dirty[E.term_cy] = 1;
             break;
         }
         case 'X': {
@@ -8007,6 +8029,7 @@ static void resize_side_panel(int delta) {
     if (nw < 14) nw = 14;
     if (nw > max_w) nw = max_w;
     E.side_width = nw;
+    E.term_full_redraw = true;
     if (E.screen_cols > 0) {
         int ratio = (nw * 1000 + E.screen_cols / 2) / E.screen_cols;
         if (ratio < 50) ratio = 50;
@@ -8089,6 +8112,7 @@ static void term_toggle_right(void) {
     E.term_top = 0;
     E.term_left = E.screen_cols - tw;
     term_alloc_grid(th, tw);
+    E.term_full_redraw = true;
 
 }
 
@@ -8130,13 +8154,17 @@ static void term_poll(void) {
     }
 }
 
-static void term_render(ABuf *ab) {
+static void term_render_rows(ABuf *ab, bool only_dirty) {
     if (!E.term_open || !E.term_cells) return;
-    int div_col = E.term_left;
-    for (int r = 0; r < E.screen_rows - 1; r++) {
-        ab_printf(ab, "\x1b[%d;%dH\x1b[38;5;37m│\x1b[0m", r + 1, div_col);
+    if (!only_dirty) {
+        int div_col = E.term_left;
+        for (int r = 0; r < E.screen_rows - 1; r++) {
+            ab_printf(ab, "\x1b[%d;%dH\x1b[38;5;37m│\x1b[0m", r + 1, div_col);
+        }
     }
     for (int y = 0; y < E.term_rows; y++) {
+        if (only_dirty && E.term_dirty && !E.term_dirty[y]) continue;
+        if (E.term_dirty) E.term_dirty[y] = 0;
         ab_printf(ab, "\x1b[%d;%dH", y + 1, E.term_left + 1);
         int last_nonempty = -1;
         for (int x = E.term_cols - 1; x >= 0; x--) {
@@ -8169,16 +8197,55 @@ static void term_render(ABuf *ab) {
         }
         ab_append(ab, "\x1b[0m\x1b[K", 7);
     }
-    int srow = E.term_rows + 1;
-    ab_printf(ab, "\x1b[%d;%dH", srow, E.term_left + 1);
-    const char *mcol = E.term_focused ? "\x1b[48;5;37;38;5;231;1m" : "\x1b[48;5;238;38;5;248m";
-    const char *lbl = " TERMINAL ";
-    int llen = (int)strlen(lbl);
-    ab_append(ab, mcol, strlen(mcol));
-    ab_append(ab, lbl, (size_t)llen);
-    ab_append(ab, "\x1b[48;5;236;38;5;250m", 20);
-    if ((E.term_cols) > (llen)) ab_append_spaces(ab, (size_t)((E.term_cols) - (llen)));
-    ab_append(ab, "\x1b[0m", 4);
+    if (!only_dirty) {
+        int srow = E.term_rows + 1;
+        ab_printf(ab, "\x1b[%d;%dH", srow, E.term_left + 1);
+        const char *mcol = E.term_focused ? "\x1b[48;5;37;38;5;231;1m" : "\x1b[48;5;238;38;5;248m";
+        const char *lbl = " TERMINAL ";
+        int llen = (int)strlen(lbl);
+        ab_append(ab, mcol, strlen(mcol));
+        ab_append(ab, lbl, (size_t)llen);
+        ab_append(ab, "\x1b[48;5;236;38;5;250m", 20);
+        if ((E.term_cols) > (llen)) ab_append_spaces(ab, (size_t)((E.term_cols) - (llen)));
+        ab_append(ab, "\x1b[0m", 4);
+    }
+}
+
+static void term_render(ABuf *ab) {
+    term_render_rows(ab, false);
+}
+
+static void term_refresh_only(void) {
+    if (!E.term_open || !E.term_cells) return;
+    int tw = get_side_panel_width();
+    if (E.term_rows != E.screen_rows - 2 || E.term_cols != tw || E.term_full_redraw) {
+        E.term_full_redraw = false;
+        editor_refresh_screen();
+        return;
+    }
+    E_render_ab.len = 0;
+    ABuf ab = E_render_ab;
+    ab_append(&ab, "\x1b[?2026h\x1b[?25l", 14);
+    term_render_rows(&ab, true);
+    if (E.term_focused) {
+        int tcy = E.term_cy;
+        int tcx = E.term_cx;
+        if (tcy < 0) tcy = 0;
+        if (tcy >= E.term_rows) tcy = E.term_rows - 1;
+        if (tcx < 0) tcx = 0;
+        if (tcx >= E.term_cols) tcx = E.term_cols - 1;
+        ab_printf(&ab, "\x1b[6 q\x1b[%d;%dH", tcy + 1, E.term_left + tcx + 1);
+    }
+    ab_append(&ab, "\x1b[?25h\x1b[?2026l", 14);
+    size_t woff = 0;
+    while (woff < ab.len) {
+        ssize_t wr = write(STDOUT_FILENO, ab.buf + woff, ab.len - woff);
+        if (wr > 0) woff += (size_t)wr;
+        else if (wr < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        else break;
+    }
+    ab.len = 0;
+    E_render_ab = ab;
 }
 
 static bool comp_char_ok(FileLang lang, unsigned char c) {
@@ -9940,6 +10007,7 @@ static void editor_refresh_screen(void) {
     render_tabline(&ab, ed_left, ed_cols);
     render_window(&ab, E.root);
     term_render(&ab);
+    E.term_full_redraw = false;
     render_cmd_out_panel(&ab);
     render_marks_panel(&ab);
     render_help_panel(&ab);
@@ -12762,7 +12830,11 @@ int main(int argc, char **argv) {
     while (!E.should_quit) {
         lsp_poll();
         term_poll();
-        editor_refresh_screen();
+        if (E.term_open && E.term_focused && !E.term_full_redraw && !E.cmd_out_open && !E.marks_open && !E.help_open && !E.fm_open && E.mode == MODE_NORMAL) {
+            term_refresh_only();
+        } else {
+            editor_refresh_screen();
+        }
         editor_process_keypress();
     }
     for (size_t i = 0; i < E.num_buffers; i++) {
