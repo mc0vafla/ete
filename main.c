@@ -469,6 +469,7 @@ typedef struct {
     int term_fg;
     int term_bg;
     bool term_bold;
+    bool term_sync_update;
     int term_esc_state;
     char term_esc_buf[256];
     size_t term_esc_len;
@@ -863,7 +864,11 @@ static int read_key(void) {
             if (n == 1) break;
             if (n == -1 && errno != EAGAIN && errno != EINTR) die("read");
         }
-        if (need_redraw) {
+        if (ready == 0 && E.term_sync_update) {
+            E.term_sync_update = false;
+            need_redraw = true;
+        }
+        if (need_redraw && !(E.term_open && E.term_sync_update)) {
             editor_refresh_screen();
         }
     }
@@ -7087,7 +7092,7 @@ static void render_window(ABuf *ab, WinNode *node) {
     while (y < text_rows) {
         if (filerow >= b->num_lines) {
             ab_printf(ab, "\x1b[%d;%dH", w->top + y + 1, w->left + 1);
-            ab_append(ab, "\x1b[38;5;60m~", 12);
+            ab_append(ab, "\x1b[38;5;60m~", 11);
             if (w->width > 1) ab_append_spaces(ab, (size_t)(w->width - 1));
             ab_append(ab, "\x1b[0m", 4);
             y++;
@@ -7506,6 +7511,7 @@ static void term_alloc_grid(int rows, int cols) {
     E.term_fg = -1;
     E.term_bg = -1;
     E.term_bold = false;
+    E.term_sync_update = false;
     E.term_esc_state = 0;
     E.term_esc_len = 0;
     E.term_utf8_len = 0;
@@ -7523,6 +7529,7 @@ static void term_close(void) {
         E.term_pid = -1;
         E.term_open = false;
         E.term_focused = false;
+        E.term_sync_update = false;
         term_free_grid();
     }
 }
@@ -7689,6 +7696,11 @@ static void term_exec_csi(char final_ch) {
     if (prefix == '>' && final_ch == 'c' && E.term_fd >= 0) {
         ssize_t r = write(E.term_fd, "\x1b[>0;10;1c", 10);
         (void)r;
+        return;
+    }
+    if (prefix == '?' && np >= 1 && p[0] == 2026) {
+        if (final_ch == 'h') E.term_sync_update = true;
+        else if (final_ch == 'l') E.term_sync_update = false;
         return;
     }
     if (prefix) return;
@@ -8126,9 +8138,18 @@ static void term_render(ABuf *ab) {
     }
     for (int y = 0; y < E.term_rows; y++) {
         ab_printf(ab, "\x1b[%d;%dH", y + 1, E.term_left + 1);
+        int last_nonempty = -1;
+        for (int x = E.term_cols - 1; x >= 0; x--) {
+            size_t idx = (size_t)y * (size_t)E.term_cols + (size_t)x;
+            if (E.term_cells[idx].fg != -1 || E.term_cells[idx].bg != -1 || E.term_cells[idx].bold ||
+                E.term_cells[idx].width != 1 || E.term_cells[idx].ch[0] != ' ' || E.term_cells[idx].ch[1] != '\0') {
+                last_nonempty = x;
+                break;
+            }
+        }
         int last_fg = -2, last_bg = -2;
         bool last_bold = false;
-        for (int x = 0; x < E.term_cols; x++) {
+        for (int x = 0; x <= last_nonempty; x++) {
             size_t idx = (size_t)y * (size_t)E.term_cols + (size_t)x;
             if (E.term_cells[idx].width == 0) continue;
             int fg = E.term_cells[idx].fg;
@@ -8146,7 +8167,7 @@ static void term_render(ABuf *ab) {
             }
             ab_append(ab, E.term_cells[idx].ch, strlen(E.term_cells[idx].ch));
         }
-        ab_append(ab, "\x1b[0m", 4);
+        ab_append(ab, "\x1b[0m\x1b[K", 7);
     }
     int srow = E.term_rows + 1;
     ab_printf(ab, "\x1b[%d;%dH", srow, E.term_left + 1);
@@ -9914,7 +9935,7 @@ static void editor_refresh_screen(void) {
 
     E_render_ab.len = 0;
     ABuf ab = E_render_ab;
-    ab_append(&ab, "\x1b[?25l", 6);
+    ab_append(&ab, "\x1b[?2026h\x1b[?25l", 14);
     tree_render(&ab);
     render_tabline(&ab, ed_left, ed_cols);
     render_window(&ab, E.root);
@@ -10005,9 +10026,20 @@ static void editor_refresh_screen(void) {
         ab_printf(&ab, "%s\x1b[%d;%dH", cshape, cy, cx);
     }
 
-    ab_append(&ab, "\x1b[?25h", 6);
-    ssize_t wr = write(STDOUT_FILENO, ab.buf, ab.len);
-    (void)wr;
+    ab_append(&ab, "\x1b[?25h\x1b[?2026l", 14);
+    size_t woff = 0;
+    while (woff < ab.len) {
+        ssize_t wr = write(STDOUT_FILENO, ab.buf + woff, ab.len - woff);
+        if (wr > 0) {
+            woff += (size_t)wr;
+        } else if (wr < 0 && errno == EINTR) {
+            continue;
+        } else if (wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        } else {
+            break;
+        }
+    }
     if (ab.cap > 1024 * 1024) {
         free(ab.buf);
         ab.buf = NULL;
